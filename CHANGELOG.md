@@ -6,6 +6,11 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
 
 ## Unreleased
 
+## 0.0.44 — 2026-11-30
+
+- **New app icon.** The `>_` of a prompt drawn in grains on a night plate, in the style of Tap's
+  icon; the tile from killi's logo is gone.
+
 ## 0.0.43 — 2026-11-23
 
 - **Fewer freezes.** Quitting, or switching Agent on Edge off or on, while the bridge was still
