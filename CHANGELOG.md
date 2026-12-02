@@ -6,6 +6,13 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
 
 ## Unreleased
 
+- **A split animation that re-shapes nothing.** A pane that is settling into place is now laid
+  out at the box it lands in and slides to the divider at paint time, clipped to the divider's
+  own half of the split; the clip and the slide both reach hit-testing, so the two halves meet
+  at the divider under the pointer. Splitting, closing and equalizing a tab move no layout, so
+  a terminal's shaped rows and a cached pane's cached frame hold still while the divider
+  sweeps, and each pane's grid still resizes exactly once when the animation settles.
+
 ## 0.1.0 — 2026-12-02
 
 - **Faster rendering and streaming (performance pass, part 1).** Glyph runs now break only on

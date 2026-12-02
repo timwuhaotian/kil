@@ -13,6 +13,7 @@ mod remote;
 mod restore;
 mod settings;
 mod settings_window;
+mod slide;
 mod terminal_element;
 mod terminal_pane;
 mod text_field;

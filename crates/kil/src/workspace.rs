@@ -32,6 +32,7 @@ use crate::{
         Store,
     },
     settings::Settings,
+    slide::slide,
     terminal_pane::{BLINK_INTERVAL, Launch, PaneEvent, TerminalPane},
     text_field::{FieldEvent, TextField},
     theme::{Theme, on_accent},
@@ -3571,31 +3572,47 @@ fn render_split(
     chrome: Chrome,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
-    let ratio = split.ratio.value(now).clamp(0., 1.);
+    // A moving split moves no layout: each pane is laid out at the box it lands in and slides
+    // to the divider at paint time (`Slide`), clipped to the divider's own half of the split
+    // (DESIGN.md §6.3). A terminal's shaped rows and a cached pane's cached frame hold still
+    // while the divider sweeps.
+    let divider_at = split.ratio.value(now).clamp(0., 1.);
+    let landing = split.ratio.target().clamp(0., 1.);
     let horizontal = split.axis == Axis::Horizontal;
     let drag = DividerDrag {
         tab: tab.id,
         split: split.id,
     };
-    let first = div()
-        .relative()
-        .flex_none()
-        .overflow_hidden()
-        .map(|el| {
+    // One pane, in the half of the split it lands in: `Slide` clips and shifts it from there.
+    let pane = |node: &Node<Entity<TerminalPane>>, near: bool, cx: &mut Context<Workspace>| {
+        let landed = div().absolute().map(|el| {
             if horizontal {
-                el.h_full().w(relative(ratio))
+                let el = el.top_0().bottom_0();
+                if near {
+                    el.left_0().w(relative(landing))
+                } else {
+                    el.left(relative(landing)).right_0()
+                }
             } else {
-                el.w_full().h(relative(ratio))
+                let el = el.left_0().right_0();
+                if near {
+                    el.top_0().h(relative(landing))
+                } else {
+                    el.top(relative(landing)).bottom_0()
+                }
             }
-        })
-        .child(render_node(&split.first, tab, now, chrome, cx));
-    let second = div()
-        .relative()
-        .flex_1()
-        .min_w_0()
-        .min_h_0()
-        .overflow_hidden()
-        .child(render_node(&split.second, tab, now, chrome, cx));
+        });
+        slide(
+            div()
+                .absolute()
+                .inset_0()
+                .child(landed.child(render_node(node, tab, now, chrome, cx))),
+            horizontal,
+            divider_at,
+            landing,
+            near,
+        )
+    };
     div()
         .relative()
         .flex()
@@ -3622,9 +3639,9 @@ fn render_split(
                 this.set_ratio(drag.tab, drag.split, ratio, cx);
             }),
         )
-        .child(first)
-        .child(second)
-        .child(divider(drag, horizontal, ratio, chrome, cx))
+        .child(pane(&split.first, true, cx))
+        .child(pane(&split.second, false, cx))
+        .child(divider(drag, horizontal, divider_at, chrome, cx))
         .into_any_element()
 }
 
