@@ -123,6 +123,17 @@ quiet frame, and replays on every frame after that.
 - `src/view.rs`: `AnyViewState::drawn_in`, set when the ranges are recorded and checked
   before they are replayed.
 
+The cascade also stood in for a missing cache key: painting bakes the element opacity into
+every primitive, and a view's key (bounds, content mask, text style) never said which opacity
+its drawing was made at. A tab fades in by its opacity, so a pane drawn in the fade's first,
+nearly transparent frame replayed that drawing for good — an idle shell stayed blank until a
+click redrew it. Now a div applies its opacity during prepaint as well as paint (as it already
+did its text style and content mask), and the cached view's key includes it: a fading pane
+draws again each frame of the fade and replays once it holds still.
+
+- `src/elements/div.rs`: `Interactivity::prepaint` runs under `with_element_opacity`.
+- `src/view.rs`: `ViewCacheKey::opacity`.
+
 ## The change: a window says whether it is showing
 
 Kil pauses work that only feeds what a window shows (its memory figures, DESIGN.md §5.2) while

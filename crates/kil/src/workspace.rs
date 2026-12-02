@@ -7203,6 +7203,8 @@ mod tests {
 /// the parent rebuilds. It must not replay ranges that frame skipped over.
 #[cfg(test)]
 mod cached_view_tests {
+    use std::{cell::Cell, rc::Rc};
+
     use gpui::{AnyView, StyleRefinement, TestAppContext};
 
     use super::*;
@@ -7244,6 +7246,59 @@ mod cached_view_tests {
                         .cached(StyleRefinement::default().size_full()),
                 )
         }
+    }
+
+    /// Counts its renders, under a parent fading by `opacity`.
+    struct Counted(Rc<Cell<usize>>);
+    impl Render for Counted {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.set(self.0.get() + 1);
+            div().size_full().bg(gpui::black()).child("pane")
+        }
+    }
+
+    struct Fading {
+        opacity: f32,
+        child: Entity<Counted>,
+    }
+    impl Render for Fading {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().opacity(self.opacity).child(
+                AnyView::from(self.child.clone()).cached(StyleRefinement::default().size_full()),
+            )
+        }
+    }
+
+    /// A tab fades in by its opacity, which painting bakes into every primitive: a cached pane
+    /// first drawn nearly transparent must not replay that drawing once the fade is over.
+    #[gpui::test]
+    fn a_cached_view_draws_again_when_its_opacity_changes(cx: &mut TestAppContext) {
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window(|_, cx| {
+            let child = cx.new(|_| Counted(renders.clone()));
+            Fading {
+                opacity: 0.1,
+                child,
+            }
+        });
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+        };
+        draw(cx);
+        assert_eq!(renders.get(), 1);
+        // Nothing changed: the pane replays.
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        draw(cx);
+        assert_eq!(renders.get(), 1);
+        window
+            .update(cx, |root, _, cx| {
+                root.opacity = 1.;
+                cx.notify();
+            })
+            .unwrap();
+        draw(cx);
+        assert_eq!(renders.get(), 2, "the pane drew again at its new opacity");
     }
 
     #[gpui::test]
