@@ -932,6 +932,11 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().active
     }
 
+    // Modified for Kil: assume visible; only macOS reports occlusion.
+    fn is_visible(&self) -> bool {
+        true
+    }
+
     fn is_hovered(&self) -> bool {
         self.borrow().hovered
     }

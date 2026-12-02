@@ -51,6 +51,18 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
   one lock instead of a full snapshot, and typing through an IME allocates nothing per
   keystroke.
 
+- **A lighter wire and a bounded event queue (performance pass, part 5).** A frame now
+  reads from the socket straight into the wire buffer without a copy, and a large paste
+  reaches the program in protocol-sized chunks instead of one frame that could exceed the
+  limit. A restored session whose saved screens are too large to replay is dropped with a
+  warning instead of exhausting memory, and the settings clamp `scrollback_lines` at
+  100 000 lines wherever it is written. The sidebar's memory reading — grid and process
+  walk alike — now runs entirely on a background thread, and waits while the window is
+  minimized or wholly covered, the state its display link already stops in. A program that
+  sets its title in a loop queues one event instead of thousands (the pane reads the latest
+  title), and the pane's event channel is bounded: past 4096 waiting events a spamming
+  program's notifications and clipboard writes drop, while exit news never does.
+
 ## 0.0.44 — 2026-11-30
 
 - **New app icon.** The `>_` of a prompt drawn in grains on a night plate, in the style of Tap's

@@ -20,7 +20,7 @@ use gpui::{
     StyleRefinement, Subscription, Task, WeakEntity, Window, actions, anchored, deferred, div,
     prelude::*, px, relative,
 };
-use kil_term::{Client, MemoryProbe, TabDesc};
+use kil_term::{Client, Session, TabDesc};
 
 use crate::{
     config, keymap,
@@ -901,7 +901,7 @@ impl Workspace {
             self.activate(0, window, cx);
         }
         self.sync_blink(window, cx);
-        self.start_memory_watch(cx);
+        self.start_memory_watch(window, cx);
         self.start_watchers_watch(cx);
     }
 
@@ -2431,20 +2431,20 @@ impl Workspace {
         cx.notify();
     }
 
-    /// What every pane costs, as far as the UI thread can tell: the grids are measured here,
-    /// and the processes are left to [`MemoryProbe::read`], which asks the kernel about every
-    /// process below each shell and belongs on a background thread.
-    fn memory_probes(&self, cx: &App) -> Vec<(TabId, Vec<MemoryProbe>)> {
+    /// What every pane costs, as far as the UI thread can tell: its sessions are gathered
+    /// here, and `Session::memory_probe` and its `MemoryProbe::read` — the kernel walk over
+    /// every process below each shell — run on a background thread.
+    fn memory_sessions(&self, cx: &App) -> Vec<(TabId, Vec<Session>)> {
         self.tabs
             .iter()
             .map(|tab| {
-                let probes = tab
+                let sessions = tab
                     .tree
                     .leaves()
                     .iter()
-                    .filter_map(|pane| pane.read(cx).memory_probe())
+                    .filter_map(|pane| pane.read(cx).memory_session())
                     .collect();
-                (tab.id, probes)
+                (tab.id, sessions)
             })
             .collect()
     }
@@ -2490,40 +2490,60 @@ impl Workspace {
         }
     }
 
-    /// [`Self::memory_probes`] read on this thread, for tests.
+    /// [`Self::memory_sessions`] read on this thread, for tests.
     #[cfg(test)]
     fn refresh_memory(&mut self, cx: &mut Context<Self>) {
         let readings: Vec<_> = self
-            .memory_probes(cx)
+            .memory_sessions(cx)
             .into_iter()
-            .map(|(id, probes)| (id, probes.into_iter().map(MemoryProbe::read).sum()))
+            .map(|(id, sessions)| {
+                let sum = sessions
+                    .into_iter()
+                    .map(|session| session.memory_probe().read())
+                    .sum();
+                (id, sum)
+            })
             .collect();
         self.apply_memory(&readings, kil_term::system::memory(), cx);
     }
 
     /// Reads what the panes cost, every [`MEMORY_INTERVAL`]. The reading walks every pane's
-    /// process tree through the kernel, so it runs on a background thread.
-    fn start_memory_watch(&mut self, cx: &mut Context<Self>) {
-        self.memory_task = Some(cx.spawn(async move |this, cx| {
+    /// process tree through the kernel, so it runs on a background thread — and it waits
+    /// while the window is minimized or wholly occluded (DESIGN.md §5.2).
+    fn start_memory_watch(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.memory_task = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(MEMORY_INTERVAL).await;
-                let Ok(probes) = this.update(cx, |this, cx| this.memory_probes(cx)) else {
+                // The display link stops in the same state, and so does this: a hidden Kil
+                // shows no figures, so it owes the kernel no walk every two seconds.
+                let Ok(sessions) = this.update_in(cx, |this, window, cx| {
+                    window.is_visible().then(|| this.memory_sessions(cx))
+                }) else {
                     break;
+                };
+                let Some(sessions) = sessions else {
+                    continue;
                 };
                 let (readings, system) = cx
                     .background_executor()
                     .spawn(async move {
-                        let readings: Vec<_> = probes
+                        // The probes and their read both happen here; the sessions above are
+                        // cheap clones of shared handles (DESIGN.md §5.2).
+                        let readings: Vec<_> = sessions
                             .into_iter()
-                            .map(|(id, probes)| {
-                                (id, probes.into_iter().map(MemoryProbe::read).sum())
+                            .map(|(id, sessions)| {
+                                let sum = sessions
+                                    .into_iter()
+                                    .map(|session| session.memory_probe().read())
+                                    .sum();
+                                (id, sum)
                             })
                             .collect();
                         (readings, kil_term::system::memory())
                     })
                     .await;
                 if this
-                    .update(cx, |this, cx| this.apply_memory(&readings, system, cx))
+                    .update_in(cx, |this, _, cx| this.apply_memory(&readings, system, cx))
                     .is_err()
                 {
                     break;
@@ -6757,7 +6777,7 @@ mod tests {
             cell_width: 8,
             cell_height: 16,
         });
-        drop(client.spawn("orphan-1", &config, |_| {}).unwrap());
+        drop(client.spawn("orphan-1", config, |_| {}).unwrap());
         let (workspace, cx) = workspace_on(Arc::clone(&client), None, cx);
         assert_eq!(started(&workspace, cx).0, "orphan-1");
         assert_eq!(tab_count(&workspace, cx), 1);
@@ -6775,7 +6795,7 @@ mod tests {
             cell_width: 8,
             cell_height: 16,
         });
-        drop(client.spawn("orphan-1", &config, |_| {}).unwrap());
+        drop(client.spawn("orphan-1", config, |_| {}).unwrap());
         let dir = scratch_dir("connecting");
         let store = Store::at(dir.clone());
         cx.update(|cx| {

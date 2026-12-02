@@ -7,6 +7,10 @@ use serde::Deserialize;
 
 use crate::theme::ThemeName;
 
+/// The most lines of scrollback a pane keeps. It holds two grids (DESIGN.md §14.4), and at
+/// 140 columns a line is ~9.6 kB: an unclamped million lines would be ~9.6 GB each (§5.2).
+pub const MAX_SCROLLBACK_LINES: usize = 100_000;
+
 /// User settings; every key is optional in the file.
 #[expect(
     clippy::struct_excessive_bools,
@@ -98,7 +102,10 @@ impl Settings {
         Ok(Self {
             font_family: file.font_family.map_or(defaults.font_family, Into::into),
             font_size,
-            scrollback_lines: file.scrollback_lines.unwrap_or(defaults.scrollback_lines),
+            scrollback_lines: file
+                .scrollback_lines
+                .unwrap_or(defaults.scrollback_lines)
+                .min(MAX_SCROLLBACK_LINES),
             option_as_meta: file.option_as_meta.unwrap_or(defaults.option_as_meta),
             cursor_blink: file.cursor_blink.unwrap_or(defaults.cursor_blink),
             theme: file.theme.unwrap_or(defaults.theme),

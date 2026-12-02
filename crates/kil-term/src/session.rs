@@ -282,6 +282,9 @@ impl MemoryProbe {
 /// Dropping a local session closes it without blocking: its thread hangs up the child and
 /// the reaper finishes it (DESIGN.md §4.5). Dropping a remote one only detaches from it: the
 /// program keeps running in the server. [`Session::close`] ends either.
+///
+/// Cheap to clone: the terminal and the feed are shared handles.
+#[derive(Clone)]
 pub struct Session {
     term: Arc<FairMutex<Term<EventProxy>>>,
     link: Link,
@@ -295,6 +298,7 @@ pub struct Session {
     remote: Arc<Mutex<RemoteState>>,
 }
 
+#[derive(Clone)]
 enum Link {
     Local(LoopSender),
     Remote(Remote),
@@ -487,7 +491,20 @@ impl Session {
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
         match &self.link {
             Link::Local(io) => io.input(bytes.into()),
-            Link::Remote(remote) => remote.send(wire::Frame::Input(bytes.into().into_owned())),
+            Link::Remote(remote) => {
+                let bytes = bytes.into().into_owned();
+                // A paste over the frame limit would trip it and hang the connection up,
+                // losing the paste: an oversized Input goes as several frames, which the
+                // server appends in order (DESIGN.md §14.4). The common case — a keystroke
+                // — moves as one frame without a copy.
+                if bytes.len() <= wire::OUTPUT_CHUNK {
+                    remote.send(wire::Frame::Input(bytes));
+                } else {
+                    for chunk in bytes.chunks(wire::OUTPUT_CHUNK) {
+                        remote.send(wire::Frame::Input(chunk.to_vec()));
+                    }
+                }
+            }
         }
     }
 
@@ -508,6 +525,14 @@ impl Session {
     #[must_use]
     pub fn is_dirty(&self) -> bool {
         self.events.is_dirty()
+    }
+
+    /// The last title the program set, with this session's pending title event taken: the
+    /// pane reads the value through this when the (coalesced) `Title` event arrives, so a
+    /// program that retitles in a loop costs one event (DESIGN.md §6.4).
+    #[must_use]
+    pub fn take_title(&self) -> Option<String> {
+        self.events.take_title()
     }
 
     /// The last title the program set, for a roster naming panes nobody is drawing

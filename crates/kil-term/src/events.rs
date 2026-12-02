@@ -72,6 +72,9 @@ struct Shared {
     colors: Mutex<Vec<ColorQuery>>,
     /// The last title the program set, for a client that attaches later.
     title: Mutex<Option<String>>,
+    /// A `Title` signal is outstanding. Set like `dirty`, so a program that retitles in a
+    /// loop coalesces to one event.
+    title_pending: AtomicBool,
 }
 
 impl EventProxy {
@@ -84,6 +87,7 @@ impl EventProxy {
             role,
             colors: Mutex::new(Vec::new()),
             title: Mutex::new(None),
+            title_pending: AtomicBool::new(false),
         }))
     }
 
@@ -126,6 +130,13 @@ impl EventProxy {
         *self.0.size.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The stored title, with the pending signal taken: cleared before the read, so a title
+    /// set while the consumer runs still signals.
+    pub(crate) fn take_title(&self) -> Option<String> {
+        self.0.title_pending.store(false, Ordering::Release);
+        self.title()
+    }
+
     pub(crate) fn title(&self) -> Option<String> {
         self.0
             .title
@@ -136,7 +147,12 @@ impl EventProxy {
 
     fn set_title(&self, title: Option<String>) {
         (*self.0.title.lock().unwrap_or_else(PoisonError::into_inner)).clone_from(&title);
-        self.emit(SessionEvent::Title(title));
+        // Coalesced like `Wakeup`: the value is stored and the signal fires only when none
+        // is outstanding, so a program setting the title a thousand times queues one event
+        // (DESIGN.md §6.4). The consumer reads the value through `take_title`.
+        if !self.0.title_pending.swap(true, Ordering::Release) {
+            self.emit(SessionEvent::Title(title));
+        }
     }
 
     /// Answers the program directly from the PTY thread: no UI round trip, so programs that

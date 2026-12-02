@@ -340,7 +340,7 @@ high-water mark** and making it visible.
 
 - `scrollback_lines = 10_000` by default (configurable). The documented per-pane maximum is `2 × scrollback_lines × cols × 24 B` — scrollback is held twice, by the server and by the mirror (§14.4) — which is about **64 MiB at 140 columns**.
 - **Ledger.** `kil-term` exposes `Session::memory()`: the grid (`2 × (history + viewport) × cols × 24 B`, one grid per Term — the server's truth and the app's mirror (§14.4)) and, in `process_bytes`, the resident memory of the session's program and everything it started (the shell's process tree, walked by parent link). The history part takes `max(active, inactive grid history)`: a full-screen program parks the scrollback off the active grid, where `grid.history_size()` reads 0, so the ledger swaps the screens for the read and puts them back exactly (§14.5).
-- **What the panes cost, and what the system is doing.** The sidebar shows each tab's figure (its panes' grid plus their programs) next to the title, from 100 MB on, and the total for every tab in the footer. Under memory pressure the footer also shows how much swap is in use. The figures are read every 2 s, the processes on a background thread (the grids on the UI thread, `Session::memory_probe`), since walking every pane's process tree asks the kernel about each process. *Why:* the system charges a program's memory to the app that started it, so macOS's "out of memory" alert names Kil, not the agent that grew. The figures say which pane to close.
+- **What the panes cost, and what the system is doing.** The sidebar shows each tab's figure (its panes' grid plus their programs) next to the title, from 100 MB on, and the total for every tab in the footer. Under memory pressure the footer also shows how much swap is in use. The figures are read every 2 s, and the reading runs entirely on a background thread — the grids are measured there too, from a `Session` clone that is only a shared handle — since walking every pane's process tree asks the kernel about each process. The reading waits while the window is minimized or wholly covered, the same state its display link stops in (§6.4): a hidden Kil shows no figures, so it owes the kernel no walk. *Why:* the system charges a program's memory to the app that started it, so macOS's "out of memory" alert names Kil, not the agent that grew. The figures say which pane to close.
 - `cmd-k` clears scrollback. The memory is reused by later growth, as measured, and the docs say so.
 - OSC 52 is copy-only. Apps can't read your clipboard.
 
@@ -409,6 +409,12 @@ sessions took.
 **Leaving.** A quit takes the state synchronously and writes it on the background executor, and
 runs the stop-all round trip there too; the process goes when they land, so neither the disk nor
 the server's grace (§4.6) blocks the window (§4.9).
+
+**Events and titles.** The channel a pane's session writes its events to is bounded: past 4096
+waiting events, a spamming program's notifications and clipboard writes drop — exit news never
+does (§4.5). A program that sets its title in a loop coalesces to one event: the value is stored
+and the signal queues only when none is outstanding, so the pane reads the latest title instead
+of replaying every one, and a burst of output queues one `Wakeup` the same way (§5.3).
 
 **Measured** (release, one pane, M4 Pro, macOS 27.0):
 - **Throughput.** `seq 1 3000000` takes 3.5–4.0 s, and 300k colored lines with CJK take 0.5 s. That's the macOS PTY limit: BSD `script` relaying the same `seq` through a PTY takes 4.6 s. The PTY thread spends ~70% of its time in `read`/`kevent` and ~22% in the VT parser. The UI thread uses ~0.25 s over the whole run, about 0.5 ms per frame.

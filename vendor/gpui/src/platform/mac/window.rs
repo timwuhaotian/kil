@@ -1244,6 +1244,18 @@ impl PlatformWindow for MacWindow {
         unsafe { self.0.lock().native_window.isKeyWindow() == YES }
     }
 
+    // Modified for Kil: the display link's own criterion
+    // (`window_did_change_occlusion_state` stops it on the same state).
+    fn is_visible(&self) -> bool {
+        unsafe {
+            self.0
+                .lock()
+                .native_window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::NSWindowOcclusionStateVisible)
+        }
+    }
+
     // is_hovered is unused on macOS. See Window::is_window_hovered.
     fn is_hovered(&self) -> bool {
         false

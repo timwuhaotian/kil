@@ -29,7 +29,7 @@ fn server(name: &str) -> (PathBuf, Client) {
 
 #[expect(clippy::unwrap_used, reason = "test helper: a failure fails the test")]
 fn spawn(client: &Client, id: &str, config: &SessionConfig) -> Session {
-    client.spawn(id, config, |_| {}).unwrap()
+    client.spawn(id, config.clone(), |_| {}).unwrap()
 }
 
 #[expect(clippy::unwrap_used, reason = "test helper: a failure fails the test")]
@@ -361,7 +361,7 @@ fn child_exit_should_reach_the_client_with_its_status() {
     let (_dir, client) = server("exit");
     let (tx, rx) = mpsc::channel();
     let session = client
-        .spawn("a-1", &sh("/bin/sleep 0.3; exit 3"), move |event| {
+        .spawn("a-1", sh("/bin/sleep 0.3; exit 3"), move |event| {
             let _ = tx.send(event);
         })
         .unwrap();
@@ -522,14 +522,14 @@ fn a_spawn_should_claim_its_id_before_the_session_is_installed() {
     config.replay = vec![b'x'; 8 << 20];
     let spawner = {
         let (client, config) = (Arc::clone(&client), config);
-        std::thread::spawn(move || client.spawn("a-1", &config, |_| {}))
+        std::thread::spawn(move || client.spawn("a-1", config, |_| {}))
     };
     // The claim is in the list before the spawn is done.
     assert!(wait_until(Duration::from_secs(20), || client
         .sessions()
         .is_ok_and(|ids| ids.iter().any(|id| id == "a-1"))));
     let Err(refused) = client
-        .spawn("a-1", &sh("exit 0"), |_| {})
+        .spawn("a-1", sh("exit 0"), |_| {})
         .map_err(|err| err.to_string())
     else {
         panic!("a second spawn of a claimed id must be refused");
@@ -571,7 +571,7 @@ fn notifications_should_reach_a_client_through_the_server() {
     let session = client
         .spawn(
             "a-1",
-            &sh("printf '\\033]9;Done\\aOK'; exec /bin/sleep 600"),
+            sh("printf '\\033]9;Done\\aOK'; exec /bin/sleep 600"),
             move |event| {
                 let _ = tx.send(event);
             },

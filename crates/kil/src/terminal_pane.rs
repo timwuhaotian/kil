@@ -18,8 +18,8 @@ use gpui::{
     SharedString, Size, Task, UTF16Selection, WeakEntity, Window, actions, div, point, prelude::*,
 };
 use kil_term::{
-    Client, Frame, GridSize, MemoryProbe, Palette, SelectionKind, Session, SessionConfig,
-    SessionEvent, Transcript, ViewportCell,
+    Client, Frame, GridSize, Palette, SelectionKind, Session, SessionConfig, SessionEvent,
+    Transcript, ViewportCell,
 };
 
 use crate::{
@@ -289,6 +289,25 @@ impl Focusable for TerminalPane {
     }
 }
 
+/// The sink a pane's session writes its events to: its channel, bounded (DESIGN.md §6.4).
+/// A program spamming while the UI is blocked must not queue without bound — past the cap the
+/// spam (notifications, clipboard writes) drops. Exit news never do.
+fn event_sink(
+    tx: mpsc::UnboundedSender<SessionEvent>,
+) -> impl Fn(SessionEvent) + Clone + Send + Sync {
+    const CAP: usize = 4096;
+    move |event| {
+        let droppable = matches!(
+            event,
+            SessionEvent::Notify(_) | SessionEvent::ClipboardStore(_)
+        );
+        if droppable && tx.len() >= CAP {
+            return;
+        }
+        let _ = tx.unbounded_send(event);
+    }
+}
+
 impl TerminalPane {
     pub fn new(launch: Launch, client: Arc<Client>, cx: &mut Context<Self>) -> Self {
         let Launch {
@@ -304,9 +323,7 @@ impl TerminalPane {
 
         let (tx, rx) = mpsc::unbounded();
         let (resize_tx, resize_rx) = mpsc::unbounded();
-        let sink = move |event| {
-            let _ = tx.unbounded_send(event);
-        };
+        let sink = event_sink(tx);
         let session_id = id.clone();
         // Socket round trips, and a fork+exec in the server: keep them off the UI thread.
         let spawn = cx.background_spawn(async move {
@@ -324,7 +341,7 @@ impl TerminalPane {
                 // (DESIGN.md §4.9).
                 config.replay = store.transcript(&session_id);
             }
-            client.spawn(&session_id, &config, sink)
+            client.spawn(&session_id, config, sink)
         });
         let tasks = vec![
             cx.spawn(async move |this, cx| {
@@ -422,14 +439,10 @@ impl TerminalPane {
         true
     }
 
-    /// What this pane costs the machine: its grid, and the program running in it. Taken
-    /// here, read with [`MemoryProbe::read`] wherever the kernel may be asked about the
-    /// program's processes.
-    ///
-    /// The program is the larger part: an agent with its own subprocesses dwarfs the
-    /// terminal's own scrollback (DESIGN.md §5.2).
-    pub fn memory_probe(&self) -> Option<MemoryProbe> {
-        self.session.as_ref().map(Session::memory_probe)
+    /// This pane's session, for a background read of its memory figures (DESIGN.md §5.2):
+    /// the probe is taken and read on a clone of the shared handle, off the UI thread.
+    pub fn memory_session(&self) -> Option<Session> {
+        self.session.clone()
     }
 
     /// The program ended on its own with a failure (or never started): the banner is up.
@@ -682,8 +695,14 @@ impl TerminalPane {
                     self.schedule_info_refresh(cx);
                     cx.notify();
                 }
-                SessionEvent::Title(title) => {
-                    self.title = title
+                SessionEvent::Title(_) => {
+                    // The event is only the signal: the latest title is read from the
+                    // session, so a program setting it a thousand times queues one event
+                    // (DESIGN.md §6.4).
+                    self.title = self
+                        .session
+                        .as_ref()
+                        .and_then(Session::take_title)
                         .filter(|title| !title.trim().is_empty())
                         .map(Into::into);
                     self.schedule_info_refresh(cx);

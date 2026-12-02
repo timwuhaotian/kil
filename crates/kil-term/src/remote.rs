@@ -215,25 +215,32 @@ impl Client {
     pub fn spawn(
         &self,
         id: &str,
-        config: &SessionConfig,
+        config: SessionConfig,
         sink: impl Fn(SessionEvent) + Send + Sync + 'static,
     ) -> Result<Session, SpawnError> {
-        let config = stamped(config);
+        let mut config = stamped(config);
+        let scrollback_lines = config.scrollback_lines;
+        // A saved screen over half the frame limit would trip it on the server and hang the
+        // connection up, so the pane could never reopen: the replay goes (logged) and the
+        // pane starts on a blank screen (DESIGN.md §4.9).
+        if config.replay.len() > wire::MAX_FRAME / 2 {
+            log::warn!(
+                "saved screen of {} bytes is too big to reopen; starting the pane without it",
+                config.replay.len()
+            );
+            config.replay.clear();
+        }
         let mut stream = self.connection().map_err(SpawnError::Server)?;
+        // The config, with its replay, is moved into the frame: the saved screen is copied
+        // once, into the wire's buffer, on its way to the server.
         let request = Frame::Spawn {
             id: id.to_owned(),
-            config: config.clone(),
+            config,
         };
         wire::send(&mut stream, &request).map_err(SpawnError::Server)?;
         match wire::receive(&mut stream).map_err(SpawnError::Server)? {
             Some(Frame::Attached(identity)) => self
-                .mirror(
-                    stream,
-                    id,
-                    identity,
-                    config.scrollback_lines,
-                    Box::new(sink),
-                )
+                .mirror(stream, id, identity, scrollback_lines, Box::new(sink))
                 .map_err(SpawnError::Server),
             Some(Frame::Failed(message)) => Err(SpawnError::Refused(message)),
             other => Err(SpawnError::Server(match other {
@@ -284,8 +291,7 @@ fn request_attach(stream: &mut UnixStream, id: &str) -> io::Result<Option<wire::
 /// client: the scanner that picks notifications out of the output runs in the mirror feed.
 /// Env in the config is applied after the server's own stamp, so this wins on old servers
 /// too, without a protocol change.
-fn stamped(config: &SessionConfig) -> SessionConfig {
-    let mut config = config.clone();
+fn stamped(mut config: SessionConfig) -> SessionConfig {
     for (name, value) in [
         ("TERM_PROGRAM", "kil"),
         ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
@@ -386,7 +392,8 @@ fn mirror(
 }
 
 /// Frames to the server for one session, from any thread. Dropping it ends the feed and
-/// closes the connection, which only detaches the session.
+/// closes the connection, which only detaches the session. Cheap to clone.
+#[derive(Clone)]
 pub(crate) struct Remote {
     tx: Option<Sender<Frame>>,
     poller: Arc<Poller>,
@@ -709,7 +716,7 @@ mod tests {
             ("TERM_PROGRAM_VERSION".into(), "0.0.8".into()),
             ("OTHER".into(), "kept".into()),
         ];
-        let config = stamped(&config);
+        let config = stamped(config);
         let get = |name: &str| {
             config
                 .env

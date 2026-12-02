@@ -745,6 +745,11 @@ impl PlatformWindow for WindowsWindow {
         self.0.hwnd == unsafe { GetActiveWindow() }
     }
 
+    // Modified for Kil: assume visible; only macOS reports occlusion.
+    fn is_visible(&self) -> bool {
+        true
+    }
+
     fn is_hovered(&self) -> bool {
         self.0.state.borrow().hovered
     }

@@ -195,6 +195,11 @@ impl PlatformWindow for TestWindow {
         false
     }
 
+    // Modified for Kil: a test window stands in for a visible one.
+    fn is_visible(&self) -> bool {
+        true
+    }
+
     fn is_hovered(&self) -> bool {
         false
     }

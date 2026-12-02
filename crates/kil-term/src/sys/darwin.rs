@@ -484,17 +484,28 @@ pub(crate) fn open_fds(pid: i32) -> io::Result<Vec<RawFd>> {
     }
 }
 
+thread_local! {
+    /// Reused across the recursions of one process-tree walk (DESIGN.md §5.2): a fresh
+    /// 16 KiB at every node is what a walk through a busy agent's tree costs otherwise.
+    static CHILD_PIDS: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// PIDs whose parent is `pid`, including unreaped zombies.
 pub(crate) fn child_pids(pid: i32) -> Vec<i32> {
-    let mut pids = vec![0_i32; 4096];
-    let Ok(size) = c_int::try_from(pids.len() * size_of::<i32>()) else {
-        return Vec::new();
-    };
-    // SAFETY: the buffer holds `size` bytes; libproc returns the number of PIDs written.
-    let count = unsafe { libc::proc_listchildpids(pid, pids.as_mut_ptr().cast(), size) };
-    pids.truncate(usize::try_from(count).unwrap_or(0));
-    pids.retain(|&pid| pid > 0);
-    pids
+    CHILD_PIDS.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        scratch.clear();
+        scratch.resize(4096, 0);
+        let Ok(size) = c_int::try_from(scratch.len() * size_of::<i32>()) else {
+            return Vec::new();
+        };
+        // SAFETY: the buffer holds `size` bytes; libproc returns the number of PIDs written.
+        let count = unsafe { libc::proc_listchildpids(pid, scratch.as_mut_ptr().cast(), size) };
+        scratch.truncate(usize::try_from(count).unwrap_or(0));
+        scratch.retain(|&pid| pid > 0);
+        // Cloned out: the recursion below each child needs the list to stay put.
+        scratch.clone()
+    })
 }
 
 /// Resident memory of `pid`, in bytes.

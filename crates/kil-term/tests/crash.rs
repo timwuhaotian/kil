@@ -63,7 +63,7 @@ fn crash_as_server(marker: &Path) -> ! {
     let client = kil_term::Client::connect(&dir).unwrap();
     let script = format!("echo $$ > '{}'; exec /bin/sleep 600", marker.display());
     // Detached at once: only the server holds the job.
-    drop(client.spawn("a-1", &sh(&script), |_| {}).unwrap());
+    drop(client.spawn("a-1", sh(&script), |_| {}).unwrap());
     assert!(wait_until(Duration::from_secs(5), || read_pid(marker).is_some()));
     std::process::abort();
 }

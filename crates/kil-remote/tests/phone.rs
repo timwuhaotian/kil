@@ -170,7 +170,7 @@ async fn a_phone_through_the_bridge_is_reported_watching_and_driving() {
     let client = Client::connect(&dir).unwrap();
     // The app's pane: one client of its own, like every pane in the window.
     let _pane = client
-        .spawn("kil-bridge-1", &long_running(), |_| {})
+        .spawn("kil-bridge-1", long_running(), |_| {})
         .unwrap();
     assert_eq!(client.sessions().unwrap(), ["kil-bridge-1"]);
 

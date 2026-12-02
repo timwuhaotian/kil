@@ -62,7 +62,7 @@ fn an_attached_session_should_report_its_program() {
             "x=$(head -c 33554432 /dev/zero | tr '\\0' 'a'); sleep 600".into(),
         ],
     };
-    let session: Session = client.spawn("mem-1", &config, |_| {}).unwrap();
+    let session: Session = client.spawn("mem-1", config, |_| {}).unwrap();
     assert!(
         wait_until(Duration::from_secs(20), || session.process_memory()
             > 20 * 1024 * 1024),

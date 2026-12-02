@@ -16,7 +16,7 @@ use crate::{
     keymap::{self, Command},
     qr,
     remote::Remote,
-    settings::{Settings, abbreviate_home, config_dir, expand_home},
+    settings::{MAX_SCROLLBACK_LINES, Settings, abbreviate_home, config_dir, expand_home},
     text_field::{FieldEvent, TextField},
     theme::{Theme, ThemeName, hsla},
     update, workspace,
@@ -221,8 +221,11 @@ impl SettingsWindow {
         let FieldEvent::Confirmed(text) = event else {
             return;
         };
-        match text.trim().parse::<u32>() {
-            Ok(lines) => self.write("scrollback_lines", &i64::from(lines).into(), cx),
+        match text.trim().parse::<usize>() {
+            Ok(lines) => {
+                let lines = i64::try_from(lines.min(MAX_SCROLLBACK_LINES)).unwrap_or(i64::MAX);
+                self.write("scrollback_lines", &lines.into(), cx);
+            }
             Err(_) => self.error = Some("Scrollback is a whole number of lines.".into()),
         }
         let shown = self.file.scrollback_lines.to_string();

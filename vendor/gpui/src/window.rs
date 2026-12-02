@@ -1781,6 +1781,13 @@ impl Window {
         self.active.get()
     }
 
+    /// Modified for Kil: whether the window is showing on a display — not minimized and not
+    /// wholly occluded, the state the display link runs in. Timers that feed only what the
+    /// window shows wait for it to be (DESIGN.md §5.2).
+    pub fn is_visible(&self) -> bool {
+        self.platform_window.is_visible()
+    }
+
     /// Returns whether this window is considered to be the window
     /// that currently owns the mouse cursor.
     /// On mac, this is equivalent to `is_window_active`.

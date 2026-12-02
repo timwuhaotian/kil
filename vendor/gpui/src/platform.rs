@@ -480,6 +480,10 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     ) -> Option<oneshot::Receiver<usize>>;
     fn activate(&self);
     fn is_active(&self) -> bool;
+    /// Modified for Kil: whether the window is showing on a display — not minimized and
+    /// not wholly occluded. The display link runs only then, and so should timers that
+    /// feed only what the window shows.
+    fn is_visible(&self) -> bool;
     fn is_hovered(&self) -> bool;
     fn set_title(&mut self, title: &str);
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);

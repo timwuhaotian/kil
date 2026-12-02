@@ -20,7 +20,7 @@ use crate::{
 pub(crate) const PROTOCOL: u32 = 2;
 pub(crate) const MIN_PROTOCOL: u32 = 1;
 /// A frame larger than this is a corrupt or hostile stream.
-const MAX_FRAME: usize = 16 << 20;
+pub(crate) const MAX_FRAME: usize = 16 << 20;
 /// Output is forwarded in chunks of at most this many bytes.
 pub(crate) const OUTPUT_CHUNK: usize = 64 << 10;
 
@@ -557,12 +557,7 @@ impl Inbox {
         self.buf.drain(..self.start);
         self.start = 0;
         loop {
-            // Read straight into the buffer's tail.
-            let filled = self.buf.len();
-            self.buf.resize(filled + OUTPUT_CHUNK, 0);
-            let result = stream.read(&mut self.buf[filled..]);
-            self.buf.truncate(filled + *result.as_ref().unwrap_or(&0));
-            match result {
+            match self.read_spare(stream) {
                 Ok(0) => return Ok(false),
                 Ok(_) => {}
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(true),
@@ -570,6 +565,31 @@ impl Inbox {
                 Err(err) => return Err(err),
             }
         }
+    }
+
+    /// Reads into the buffer's spare capacity: a frame is as small as 5 bytes and a zero-fill
+    /// of the 64 KiB chunk per read was paid for all of them (DESIGN.md §14.4). How many
+    /// bytes were read.
+    #[expect(
+        unsafe_code,
+        reason = "the read initializes the tail it fills, and its count says how much"
+    )]
+    fn read_spare(&mut self, stream: &mut impl Read) -> io::Result<usize> {
+        let filled = self.buf.len();
+        self.buf.reserve(OUTPUT_CHUNK);
+        // SAFETY: see the function's `expect`.
+        let result = unsafe {
+            let spare = self.buf.spare_capacity_mut();
+            stream.read(std::slice::from_raw_parts_mut(
+                spare.as_mut_ptr().cast::<u8>(),
+                spare.len(),
+            ))
+        };
+        if let Ok(read) = result {
+            // SAFETY: the read initialized these `read` bytes at the tail.
+            unsafe { self.buf.set_len(filled + read) };
+        }
+        result
     }
 
     /// The next complete frame, if one has arrived.

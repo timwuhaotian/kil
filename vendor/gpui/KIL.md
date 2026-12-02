@@ -97,6 +97,22 @@ Every changed place is marked `Modified for Kil`:
 - `src/view.rs`: `AnyView`'s prepaint and paint no longer wrap the rebuild in
   `window.refreshing`.
 
+## The change: a window says whether it is showing
+
+Kil pauses work that only feeds what a window shows (its memory figures, DESIGN.md §5.2) while
+the window is minimized or wholly covered. macOS keeps that fact on the window — the same
+occlusion state that stops the display link above — but gpui never surfaced it.
+
+Every changed place is marked `Modified for Kil`:
+
+- `src/platform.rs`: `PlatformWindow::is_visible`, next to `is_active`.
+- `src/platform/mac/window.rs`: answers from `occlusionState`, the display link's own criterion.
+  A minimized window is occluded, so it answers `false` for both cases.
+- `src/platform/linux/wayland/window.rs`, `src/platform/linux/x11/window.rs`,
+  `src/platform/windows/window.rs`, `src/platform/test/window.rs`: answer `true` — only macOS
+  reports occlusion.
+- `src/window.rs`: `Window::is_visible` forwards to the platform window.
+
 ## Updating gpui
 
 Copy the new version's crate from `~/.cargo/registry/src/*/gpui-<version>` here, without
