@@ -56,6 +56,18 @@ Every changed place is marked `Modified for Kil`:
   request-frame callback counts idle frames and pauses; `on_next_frame` and `dispatch_event`
   wake it.
 
+The batch's fixes, likewise marked `Modified for Kil`:
+
+- `src/window.rs`: a `notify` during a draw now marks the window dirty instead of being
+  dropped — otherwise nothing would draw and a paused link would never wake again. The
+  pause-to-first-frame gap, the one half of the ≤1-frame KPI that was unmeasured, is logged
+  (`first frame after the display link resumed`) for every wake.
+- `src/platform/mac/display_link.rs`: dropping the link resumes the dispatch source before
+  cancelling it. A suspended dispatch source cancelled while suspended leaks its few KiB (its
+  cancel handler never runs), which is what every closed window, ⌘Tab and layer change did;
+  the source is born suspended and `stop` suspends it again, so the drop's resume is always
+  exactly the one owed.
+
 Besides, `src/taffy.rs` types two float literals (`0.0_f32`, `1.0_f32`): as a path dependency
 gpui's warnings show, and Rust 1.94 warns that the untyped ones will become an error.
 
@@ -112,6 +124,17 @@ Every changed place is marked `Modified for Kil`:
   `src/platform/windows/window.rs`, `src/platform/test/window.rs`: answer `true` — only macOS
   reports occlusion.
 - `src/window.rs`: `Window::is_visible` forwards to the platform window.
+
+## The trade-off: idle wins over ProMotion's refresh rate
+
+A stopped display link lets the display drop its refresh rate — a ProMotion panel falls back
+from 120 Hz when nothing presents. So the first frame after an idle window wakes can arrive a
+vsync late, and while the window sits idle it is no longer holding the panel at 120 Hz. The
+opposite cost — keeping the link alive at every refresh — was the window's whole idle CPU
+(0.33–0.40%, DESIGN.md §6.4). *Decision:* idle costs nothing, the one frame after a wake is
+accepted, and input, a scheduled frame, and one second of presenting after input keep the rate
+up where a human could notice it. The pause-to-first-frame gap is logged, so the cost stays
+measurable.
 
 ## Updating gpui
 

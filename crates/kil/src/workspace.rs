@@ -2610,33 +2610,62 @@ impl Workspace {
     }
 
     /// Asks the server which sessions a phone watches, every [`WATCHERS_INTERVAL`],
-    /// publishing this window's tabs in the same round trip so a phone's roster mirrors
-    /// the sidebar. The first round runs at once, not after an interval.
+    /// publishing this window's tabs in the same round trip so a phone's roster mirrors the
+    /// sidebar. One connection answers all of it (DESIGN.md §6.4), the tabs are published
+    /// only when they changed, and nothing runs at all while the Agent on Edge bridge is
+    /// off — no phone can be there. The first round runs at once, not after an interval.
     fn start_watchers_watch(&mut self, cx: &mut Context<Self>) {
         // Only ever started from `finish_startup`, which has just installed the client.
         let Some(client) = self.client.clone() else {
             return;
         };
         self.watchers_task = Some(cx.spawn(async move |this, cx| {
+            let mut published: Vec<TabDesc> = Vec::new();
             loop {
-                let Ok(tabs) = this.update(cx, |this, cx| this.tab_descriptions(cx)) else {
+                let Ok(tabs) = this.update(cx, |this, cx| {
+                    // Explicitly off: the marks a phone left behind are cleared once, and
+                    // the round trips wait for the bridge to come back.
+                    if cx
+                        .try_global::<crate::remote::Remote>()
+                        .is_some_and(|remote| !remote.on())
+                    {
+                        this.apply_watchers(Ok(Vec::new()), Ok(Vec::new()), cx);
+                        return None;
+                    }
+                    Some(this.tab_descriptions(cx))
+                }) else {
                     break;
                 };
-                // A socket round trip: keep it off the UI thread, like panes spawning.
-                // A failed publish (an older server hangs up on it) is ignored: presence
-                // polling carries on either way.
-                let (watched, controlling) = cx
+                let Some(tabs) = tabs else {
+                    cx.background_executor().timer(WATCHERS_INTERVAL).await;
+                    continue;
+                };
+                let changed = tabs != published;
+                // A socket round trip: keep it off the UI thread, like panes spawning. A
+                // failed one (an older server hangs up on an unknown frame) is ignored:
+                // presence polling carries on either way, and the marks a failed query
+                // left standing are kept.
+                let (answer, tabs) = cx
                     .background_executor()
                     .spawn({
                         let client = Arc::clone(&client);
                         async move {
-                            let _ = client.publish_tabs(&tabs);
-                            (client.watchers(), client.controlling())
+                            let answer = client.presence(changed.then_some(tabs.as_slice()));
+                            (answer, tabs)
                         }
                     })
                     .await;
+                let Ok((watched, controlling)) = answer else {
+                    cx.background_executor().timer(WATCHERS_INTERVAL).await;
+                    continue;
+                };
+                if changed {
+                    published = tabs;
+                }
                 if this
-                    .update(cx, |this, cx| this.apply_watchers(watched, controlling, cx))
+                    .update(cx, |this, cx| {
+                        this.apply_watchers(Ok(watched), Ok(controlling), cx);
+                    })
                     .is_err()
                 {
                     break;

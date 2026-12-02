@@ -84,6 +84,46 @@ fn watchers_should_list_sessions_with_another_client_attached() {
 }
 
 #[test]
+fn presence_should_publish_and_answer_watchers_on_one_connection() {
+    // The app's round trip every two seconds: the sidebar's tabs and the phone's presence
+    // on one connection, so the poll costs one socket and one served thread, not three of
+    // each. A publish is sent only when the sidebar changed, and its absence leaves the
+    // published tabs standing.
+    let (_dir, client) = server("presence");
+    let first = spawn(&client, "a-1", &sh("exec /bin/sleep 600"));
+    let tabs = vec![TabDesc {
+        title: "presence".into(),
+        cwd: String::new(),
+        session: "a-1".into(),
+        panes: vec!["a-1".into()],
+        pinned: false,
+        active: true,
+        status: 0,
+    }];
+    assert_eq!(
+        client.presence(Some(&tabs)).unwrap(),
+        (Vec::<String>::new(), Vec::<String>::new())
+    );
+    assert_eq!(client.tabs().unwrap(), tabs);
+    assert_eq!(
+        client.presence(None).unwrap(),
+        (Vec::<String>::new(), Vec::<String>::new())
+    );
+    assert_eq!(client.tabs().unwrap(), tabs);
+    // A phone attaching shows up in the same round trip's answer, and its leaving clears it.
+    let phone = attach(&client, "a-1");
+    assert!(wait_until(Duration::from_secs(5), || client
+        .presence(None)
+        .is_ok_and(|(watched, _)| watched == ["a-1"])));
+    drop(phone);
+    assert!(wait_until(Duration::from_secs(5), || client
+        .presence(None)
+        .is_ok_and(|(watched, _)| watched.is_empty())));
+    drop(first);
+    client.stop_all().unwrap();
+}
+
+#[test]
 fn roster_should_describe_sessions_without_attaching() {
     // A phone names every pane from the roster alone: title, working directory, and
     // whether a job runs — where `List` still gives bare ids to older clients.

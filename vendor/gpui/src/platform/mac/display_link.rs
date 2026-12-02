@@ -115,6 +115,14 @@ impl Drop for DisplayLink {
         // We might also want to upgrade to CADisplayLink, but that requires dropping old macOS support.
         std::mem::forget(self.display_link.take());
         unsafe {
+            // Modified for Kil: a suspended dispatch source must be resumed before it is
+            // cancelled — cancelled while suspended, its cancel handler never runs and the
+            // source leaks a few KiB, which is what every closed window, ⌘Tab and layer
+            // change did. The source is born suspended and `stop` suspends it again, so
+            // there is always exactly one resume to give back here.
+            dispatch_resume(crate::dispatch_sys::dispatch_object_t {
+                _ds: self.frame_requests,
+            });
             dispatch_source_cancel(self.frame_requests);
         }
     }

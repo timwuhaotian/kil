@@ -63,6 +63,20 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
   title), and the pane's event channel is bounded: past 4096 waiting events a spamming
   program's notifications and clipboard writes drop, while exit news never does.
 
+- **Fewer wakeups and sockets (performance pass, part 6).** The presence round trip —
+  the sidebar's tabs and the phone's watching/driving marks — now runs on one connection
+  instead of three every two seconds, publishes the tabs only when the sidebar changed,
+  and stops entirely while the Agent on Edge bridge is off (no phone can be there). A pane
+  nobody draws probes its job's state at 1 Hz instead of 4, and the bridge runs on one
+  runtime worker instead of one per core, with its WebSocket shim reusing its frame
+  buffers. The update window's waiting sweep is stepped by its 100 ms poll instead of an
+  endless animation that kept the display link running while the window showed, and the
+  Settings panel's bridge poll stops once the pairing is steady (its QR bitmap is drawn
+  off the UI thread). In gpui, a `notify` during a draw now marks the window dirty instead
+  of being dropped, a dropped display link no longer leaks its dispatch source, and the
+  pause-to-first-frame gap is logged; the ProMotion trade-off of the idle display link —
+  one frame after a wake against 0% idle CPU — is documented and accepted.
+
 ## 0.0.44 — 2026-11-30
 
 - **New app icon.** The `>_` of a prompt drawn in grains on a night plate, in the style of Tap's

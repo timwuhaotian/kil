@@ -102,6 +102,9 @@ struct WindowInvalidatorInner {
     // Modified for Kil: asks the platform for frames again once the window is dirty, after it
     // stopped asking while there was nothing to draw (`PlatformWindow::pause_frames`).
     pub waker: Option<Rc<dyn Fn()>>,
+    // Modified for Kil: when the link was last paused, so the first frame after it can be
+    // timed (the ≤1-frame KPI, DESIGN.md §6.4).
+    paused_at: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -117,6 +120,7 @@ impl WindowInvalidator {
                 draw_phase: DrawPhase::None,
                 dirty_views: FxHashSet::default(),
                 waker: None,
+                paused_at: None,
             })),
         }
     }
@@ -133,12 +137,32 @@ impl WindowInvalidator {
             }
             true
         } else {
+            // Modified for Kil: still marks the window dirty, without the effect: a notify
+            // during a draw would otherwise leave nothing to draw, and a display link the
+            // pause check then stops would never be woken again. `Window::draw` clears the
+            // flag when it starts, so the redraw after this one draws what the notify named.
+            inner.dirty = true;
             false
         }
     }
 
     pub fn is_dirty(&self) -> bool {
         self.inner.borrow().dirty
+    }
+
+    /// Modified for Kil: the display link is being paused; the next drawn frame is timed
+    /// against this.
+    pub fn mark_paused(&self) {
+        self.inner.borrow_mut().paused_at = Some(Instant::now());
+    }
+
+    /// Modified for Kil: how long the first frame after a pause took to arrive, once.
+    pub fn take_pause_latency(&self) -> Option<Duration> {
+        self.inner
+            .borrow_mut()
+            .paused_at
+            .take()
+            .map(|at| at.elapsed())
     }
 
     pub fn set_dirty(&self, dirty: bool) {
@@ -1074,6 +1098,11 @@ impl Window {
 
                 let drew = invalidator.is_dirty() || request_frame_options.force_render;
                 if drew {
+                    // Modified for Kil: the pause-to-first-frame gap is the ≤1-frame KPI's
+                    // unmeasured half (DESIGN.md §6.4); it is logged for every wake.
+                    if let Some(latency) = invalidator.take_pause_latency() {
+                        log::debug!("first frame after the display link resumed: {latency:?}");
+                    }
                     measure("frame duration", || {
                         handle
                             .update(&mut cx, |_, window, cx| {
@@ -1113,6 +1142,7 @@ impl Window {
                                 if !window.invalidator.is_dirty()
                                     && next_frame_callbacks.borrow().is_empty()
                                 {
+                                    window.invalidator.mark_paused();
                                     window.platform_window.pause_frames();
                                 }
                             })

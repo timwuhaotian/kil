@@ -161,6 +161,37 @@ impl Client {
         }
     }
 
+    /// The phone's presence and, when the sidebar changed, its mirror: `PublishTabs` (only
+    /// where `tabs` is `Some`) then `Watchers` then `Controllers`, answered as sequential
+    /// frames on one connection — one round trip and one thread where the app used to open
+    /// three of each every couple of seconds (DESIGN.md §6.4).
+    ///
+    /// A server older than a frame hangs up on it: the round trip then reads as no presence
+    /// (the same fallback as the single-question methods), and a publish that reached an
+    /// older server still took.
+    ///
+    /// # Errors
+    /// If the server is gone.
+    pub fn presence(&self, tabs: Option<&[TabDesc]>) -> io::Result<(Vec<String>, Vec<String>)> {
+        let mut stream = self.connection()?;
+        if let Some(tabs) = tabs {
+            wire::send(&mut stream, &Frame::PublishTabs(tabs.to_vec()))?;
+        }
+        wire::send(&mut stream, &Frame::Watchers)?;
+        wire::send(&mut stream, &Frame::Controllers)?;
+        let watched = match wire::receive(&mut stream)? {
+            Some(Frame::Watching(ids)) => ids,
+            None => return Ok((Vec::new(), Vec::new())),
+            Some(other) => return Err(unexpected(&other)),
+        };
+        let controlling = match wire::receive(&mut stream)? {
+            Some(Frame::Controlling(ids)) => ids,
+            None => Vec::new(),
+            Some(other) => return Err(unexpected(&other)),
+        };
+        Ok((watched, controlling))
+    }
+
     /// Publishes the app's tabs, in sidebar order, for a phone's roster to mirror.
     ///
     /// Sent on its own connection, never the control one: a server older than the

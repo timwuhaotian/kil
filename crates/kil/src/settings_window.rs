@@ -97,6 +97,8 @@ pub struct SettingsWindow {
     remote_warning: Option<&'static str>,
     /// The loop that watches the bridge while it runs; dropped with the bridge.
     remote_task: Option<Task<()>>,
+    /// The QR's render, on a background executor; dropped with the bridge.
+    remote_qr_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -166,6 +168,7 @@ impl SettingsWindow {
             remote_error: None,
             remote_warning: None,
             remote_task: None,
+            remote_qr_task: None,
             _subscriptions: subscriptions,
         };
         this.load_keys();
@@ -1244,24 +1247,41 @@ impl SettingsWindow {
         let weak = cx.entity().downgrade();
         self.remote_task = Some(window.spawn(cx, async move |async_cx| {
             loop {
-                let keep = async_cx
+                let delay = async_cx
                     .update(|_, cx| {
                         weak.update(cx, |this, cx| {
                             if !cx.global::<Remote>().on() {
-                                return false;
+                                return None;
                             }
                             this.remote_poll(cx);
-                            true
+                            // Steady — the QR is up and the phone has paired, or an error
+                            // settled it — ends the poll: an open panel on a running bridge
+                            // then costs no wakeups at all (DESIGN.md §6.4). Until then the
+                            // QR waits on the bridge (fast) and the pairing on a human scan
+                            // (slow).
+                            if this.remote_steady() {
+                                return None;
+                            }
+                            Some(if this.remote_qr.is_some() {
+                                Duration::from_secs(2)
+                            } else {
+                                Duration::from_millis(500)
+                            })
                         })
-                        .unwrap_or(false)
+                        .unwrap_or(None)
                     })
-                    .unwrap_or(false);
-                if !keep {
+                    .unwrap_or(None);
+                let Some(delay) = delay else {
                     break;
-                }
-                async_io::Timer::after(Duration::from_millis(500)).await;
+                };
+                async_io::Timer::after(delay).await;
             }
         }));
+    }
+
+    /// The watch's end: nothing about the bridge can change what the panel draws any more.
+    fn remote_steady(&self) -> bool {
+        self.remote_error.is_some() || (self.remote_qr.is_some() && self.remote_paired)
     }
 
     fn remote_stop_inner(&mut self, cx: &mut Context<Self>) {
@@ -1269,6 +1289,7 @@ impl SettingsWindow {
         // Dropping the task ends the loop at once; leaving it to notice the
         // bridge is gone would run two loops after a restart.
         self.remote_task = None;
+        self.remote_qr_task = None;
         self.remote_warning = None;
         self.remote_qr = None;
         self.remote_code = None;
@@ -1296,20 +1317,34 @@ impl SettingsWindow {
             return;
         };
         if self.remote_qr.is_none()
+            && self.remote_qr_task.is_none()
             && let Some(qr) = bridge.qr()
         {
-            match qr::qr_render_image(&qr.url) {
-                Ok(image) => {
-                    self.remote_qr = Some(image);
-                    self.remote_code = Some(qr.code);
-                    self.remote_fingerprint = Some(qr.fingerprint);
-                }
-                Err(err) => self.remote_error = Some(err),
-            }
             // Asked once, the first time the QR lands: the bridge publishes it only
             // with the server up, so this reads a live answer. A server from before
             // the presence frames reports no phone, however the phone itself does.
             self.remote_warning = stale_server_warning(!bridge.reports_presence());
+            let (url, code, fingerprint) = (qr.url, qr.code, qr.fingerprint);
+            // The bitmap is a quarter-million pixel writes: on a background executor,
+            // like everything else that can wait (DESIGN.md §6.4).
+            self.remote_qr_task = Some(cx.spawn(async move |this, cx| {
+                let image = cx
+                    .background_executor()
+                    .spawn(async move { qr::qr_render_image(&url) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.remote_qr_task = None;
+                    match image {
+                        Ok(image) => {
+                            this.remote_qr = Some(image);
+                            this.remote_code = Some(code);
+                            this.remote_fingerprint = Some(fingerprint);
+                        }
+                        Err(err) => this.remote_error = Some(err),
+                    }
+                    cx.notify();
+                });
+            }));
             cx.notify();
         }
         if let Some(err) = bridge.error()

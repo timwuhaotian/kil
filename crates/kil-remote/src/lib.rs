@@ -459,7 +459,7 @@ impl Bridge {
         let thread = std::thread::Builder::new()
             .name("kil-remote".into())
             .spawn(move || {
-                let runtime = match tokio::runtime::Runtime::new() {
+                let runtime = match bridge_runtime() {
                     Ok(runtime) => runtime,
                     Err(err) => {
                         *error_slot.lock().unwrap_or_else(PoisonError::into_inner) =
@@ -852,10 +852,16 @@ async fn handle_ws_connection(mut stream: TcpStream, tls_port: u16) -> Result<()
 
     // One writer task owns the WebSocket side: TCP bytes become binary
     // frames, and pongs/close from the frame loop go through the same queue.
+    // A written-out frame comes back through `free`, so steady traffic moves
+    // two buffers instead of allocating one per frame (DESIGN.md §6.4).
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (free_tx, mut free_rx) = mpsc::channel::<Vec<u8>>(64);
     let writer = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            if ws_write.write_all(&frame).await.is_err() {
+        while let Some(mut frame) = out_rx.recv().await {
+            let written = ws_write.write_all(&frame).await.is_ok();
+            frame.clear();
+            let _ = free_tx.try_send(frame);
+            if !written {
                 break;
             }
         }
@@ -863,6 +869,7 @@ async fn handle_ws_connection(mut stream: TcpStream, tls_port: u16) -> Result<()
     let pump_tx = out_tx.clone();
     let pump = tokio::spawn(async move {
         let mut buf = vec![0u8; 64 << 10];
+        let mut frame = Vec::new();
         loop {
             match tcp_read.read(&mut buf).await {
                 Ok(0) | Err(_) => {
@@ -873,9 +880,11 @@ async fn handle_ws_connection(mut stream: TcpStream, tls_port: u16) -> Result<()
                     break;
                 }
                 Ok(n) => {
-                    if pump_tx.send(encode_ws_frame(2, &buf[..n])).await.is_err() {
+                    encode_ws_frame_into(2, &buf[..n], &mut frame);
+                    if pump_tx.send(std::mem::take(&mut frame)).await.is_err() {
                         break;
                     }
+                    frame = free_rx.try_recv().unwrap_or_default();
                 }
             }
         }
@@ -884,8 +893,9 @@ async fn handle_ws_connection(mut stream: TcpStream, tls_port: u16) -> Result<()
     // The payloads are one byte stream: continuation and binary (and,
     // defensively, text) payloads just append to the TCP side — there is no
     // message to reassemble.
+    let mut scratch = Vec::new();
     loop {
-        let (opcode, payload) = match read_ws_frame(&mut ws_read).await {
+        let (opcode, len) = match read_ws_frame(&mut ws_read, &mut scratch).await {
             Ok(frame) => frame,
             Err(err) => {
                 log::debug!("ws shim: frame read ended: {err:#}");
@@ -893,13 +903,18 @@ async fn handle_ws_connection(mut stream: TcpStream, tls_port: u16) -> Result<()
             }
         };
         if (0..=2).contains(&opcode) {
-            if tcp_write.write_all(&payload).await.is_err() {
+            if tcp_write.write_all(&scratch[..len]).await.is_err() {
                 break;
             }
         } else if opcode == 8 {
-            let _ = out_tx.send(encode_ws_frame(8, &payload)).await;
+            let _ = out_tx.send(encode_ws_frame(8, &scratch[..len])).await;
             break;
-        } else if opcode == 9 && out_tx.send(encode_ws_frame(10, &payload)).await.is_err() {
+        } else if opcode == 9
+            && out_tx
+                .send(encode_ws_frame(10, &scratch[..len]))
+                .await
+                .is_err()
+        {
             break;
         }
     }
@@ -965,9 +980,10 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// One client frame, unmasked: its opcode and payload. Client frames are
-/// masked; a single frame is capped at 16 MiB.
-async fn read_ws_frame<R>(reader: &mut R) -> Result<(u8, Vec<u8>)>
+/// One client frame, unmasked: its opcode and the payload's length in `scratch`, which the
+/// caller keeps between frames — a steady stream then allocates nothing (DESIGN.md §6.4).
+/// Client frames are masked; a single frame is capped at 16 MiB.
+async fn read_ws_frame<R>(reader: &mut R, scratch: &mut Vec<u8>) -> Result<(u8, usize)>
 where
     R: AsyncRead + Unpin,
 {
@@ -999,19 +1015,42 @@ where
         None
     };
     let len = usize::try_from(len).map_err(|_| anyhow::anyhow!("WebSocket frame too large"))?;
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).await?;
+    scratch.clear();
+    scratch.resize(len, 0);
+    reader.read_exact(scratch).await?;
     if let Some(mask) = mask {
-        for (i, byte) in payload.iter_mut().enumerate() {
-            *byte ^= mask[i % 4];
-        }
+        unmask(scratch, mask);
     }
-    Ok((opcode, payload))
+    Ok((opcode, len))
 }
 
-/// One unmasked server frame (FIN set) carrying `payload`.
-fn encode_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(payload.len() + 10);
+/// The bridge's runtime: one worker thread, since it only shuttles bytes — a default
+/// runtime parks one per core (DESIGN.md §6.4).
+fn bridge_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+}
+
+/// Undoes a client frame's masking: the four mask bytes repeat across the payload, so the
+/// XOR runs four bytes at a time.
+fn unmask(payload: &mut [u8], mask: [u8; 4]) {
+    let key = u32::from_ne_bytes(mask);
+    let (chunks, remainder) = payload.as_chunks_mut::<4>();
+    for chunk in chunks {
+        let word = u32::from_ne_bytes(*chunk);
+        *chunk = (word ^ key).to_ne_bytes();
+    }
+    for (byte, mask) in remainder.iter_mut().zip(mask.iter().cycle()) {
+        *byte ^= mask;
+    }
+}
+
+/// One unmasked server frame (FIN set) carrying `payload`, built into the caller's buffer.
+fn encode_ws_frame_into(opcode: u8, payload: &[u8], frame: &mut Vec<u8>) {
+    frame.clear();
+    frame.reserve(payload.len() + 10);
     frame.push(0x80 | opcode);
     match payload.len() {
         0..=125 => frame.push(u8::try_from(payload.len()).unwrap_or(125)),
@@ -1027,6 +1066,12 @@ fn encode_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
         }
     }
     frame.extend_from_slice(payload);
+}
+
+/// One unmasked server frame (FIN set) carrying `payload`.
+fn encode_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::new();
+    encode_ws_frame_into(opcode, payload, &mut frame);
     frame
 }
 
@@ -1776,25 +1821,27 @@ mod tests {
 
     #[tokio::test]
     async fn masked_client_frames_decode_at_every_length() {
+        let mut scratch = Vec::new();
         for payload in [vec![7u8; 3], vec![7u8; 200], vec![7u8; 70_000]] {
             let frame = masked_frame(2, &payload);
             let mut reader: &[u8] = &frame;
-            let (opcode, decoded) = read_ws_frame(&mut reader).await.unwrap();
+            let (opcode, len) = read_ws_frame(&mut reader, &mut scratch).await.unwrap();
             assert_eq!(opcode, 2);
-            assert_eq!(decoded, payload);
+            assert_eq!(&scratch[..len], payload);
         }
     }
 
     #[tokio::test]
     async fn server_frames_encode_unmasked_and_round_trip() {
+        let mut scratch = Vec::new();
         for payload in [vec![9u8; 3], vec![9u8; 200], vec![9u8; 70_000]] {
             let frame = encode_ws_frame(2, &payload);
             assert_eq!(frame[0], 0x82);
             assert_eq!(frame[1] & 0x80, 0, "server frames are unmasked");
             let mut reader: &[u8] = &frame;
-            let (opcode, decoded) = read_ws_frame(&mut reader).await.unwrap();
+            let (opcode, len) = read_ws_frame(&mut reader, &mut scratch).await.unwrap();
             assert_eq!(opcode, 2);
-            assert_eq!(decoded, payload);
+            assert_eq!(&scratch[..len], payload);
         }
         assert_eq!(encode_ws_frame(2, &[0u8; 200])[1], 126);
         assert_eq!(encode_ws_frame(2, &vec![0u8; 70_000])[1], 127);

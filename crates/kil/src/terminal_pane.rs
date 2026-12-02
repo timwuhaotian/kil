@@ -35,6 +35,9 @@ actions!(terminal, [Copy, Paste, ClearScrollback]);
 pub const BLINK_INTERVAL: Duration = Duration::from_millis(530);
 /// Process info (title, cwd, busy) refreshes at most this often, trailing the last output.
 const INFO_DEBOUNCE: Duration = Duration::from_millis(250);
+/// A pane nobody draws probes its info at 1 Hz instead ([`TerminalPane::schedule_info_refresh`],
+/// DESIGN.md §5.2): the foreground walks the kernel.
+const INFO_SLOW: Duration = Duration::from_millis(1000);
 /// A restored job is typed this long after its shell started, if the shell's line editor
 /// never announced itself (see [`TerminalPane::rerun`]).
 const RERUN_FALLBACK: Duration = Duration::from_secs(3);
@@ -240,6 +243,9 @@ pub struct TerminalPane {
     pub(crate) forwarding_guarded: bool,
     info: PaneInfo,
     info_refresh: Option<Task<()>>,
+    /// When the pane was last laid out, i.e. drawn: a pane nobody draws probes its info
+    /// more slowly (DESIGN.md §5.2).
+    drawn: Instant,
     /// Another client (a phone) is attached to this pane's session.
     watched: bool,
     /// The phone recently typed in this pane's session: it is driving, not just watching.
@@ -399,6 +405,7 @@ impl TerminalPane {
                 ..PaneInfo::default()
             },
             info_refresh: None,
+            drawn: Instant::now(),
             watched: false,
             controlled: false,
             frozen: false,
@@ -605,8 +612,16 @@ impl TerminalPane {
         if self.info_refresh.is_some() {
             return;
         }
+        // The probe walks the kernel for the foreground job, so a pane nobody draws — a
+        // streaming job in a background tab — waits a second between probes, while a pane
+        // on screen keeps answering as its job changes (DESIGN.md §5.2).
+        let delay = if self.drawn.elapsed() < INFO_SLOW {
+            INFO_DEBOUNCE
+        } else {
+            INFO_SLOW
+        };
         self.info_refresh = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(INFO_DEBOUNCE).await;
+            cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |pane, cx| {
                 pane.info_refresh = None;
                 pane.refresh_info(cx);
@@ -743,6 +758,7 @@ impl TerminalPane {
 
     /// Called by the element each prepaint with the laid-out grid.
     pub(crate) fn layout(&mut self, grid: GridSize, geometry: Geometry, palette: &Palette) {
+        self.drawn = Instant::now();
         #[cfg(test)]
         {
             self.layouts += 1;
