@@ -28,6 +28,17 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
   remote bridge pumps its tunnels in 64 KiB records instead of 8 KiB and handshakes new
   connections concurrently instead of one at a time.
 
+- **Faster launch and restore (performance pass, part 3).** The window now paints before
+  the launch's slow path runs: the session server's connect-or-launch (up to 3 s cold) and
+  the first session list run in the background, and the panes fill in when the answer lands
+  (a muted **Connecting to Kil's session server…** line shows first); the Agent on Edge
+  bridge starts after the window is open. The server claims a pane's id before spawning it,
+  so restoring many panes at once no longer queues behind one slow spawn, and a selection
+  drag runs once per move instead of twice, redrawing only when the cell under the pointer
+  changes. The server's sockets get 64 KiB buffers (macOS defaults to 8 KiB), its roster
+  probes each session's kernel state once per listing, and a wheel notch takes one terminal
+  lock.
+
 ## 0.0.44 — 2026-11-30
 
 - **New app icon.** The `>_` of a prompt drawn in grains on a night plate, in the style of Tap's

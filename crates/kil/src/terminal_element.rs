@@ -342,18 +342,25 @@ impl Element for TerminalElement {
                 }
             });
         }
-        // A selection drag stalls past the pane's edge for the same reason: moves (which
-        // scroll while held outside) and the release are caught at window level too.
-        if self.pane.read(cx).selecting {
-            let pane = self.pane.clone();
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                if phase == DispatchPhase::Capture && event.dragging() {
-                    pane.update(cx, |pane, cx| {
-                        pane.select_drag(event.position);
+        // A selection drag is handled at window level only (capture phase, once per event):
+        // past the pane's edge the pane's own move handler never fires, and its in-pane
+        // branch is gone, so a move is never handled twice and the pane is redrawn only when
+        // the drag did something. The move listener is registered every paint, not only while
+        // selecting — a press's first moves arrive before the frame that would see it — and
+        // gated on the drag inside.
+        let pane = self.pane.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture && event.dragging() && pane.read(cx).selecting {
+                pane.update(cx, |pane, cx| {
+                    if pane.select_drag(event.position) {
                         cx.notify();
-                    });
-                }
-            });
+                    }
+                });
+            }
+        });
+        // The release is caught at window level too, so it arrives wherever the pointer ended
+        // up. The listeners live one frame; each paint while selecting registers it again.
+        if self.pane.read(cx).selecting {
             let pane = self.pane.clone();
             window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                 if phase == DispatchPhase::Capture && event.button == MouseButton::Left {

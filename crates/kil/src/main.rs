@@ -26,12 +26,14 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
+    time::Instant,
 };
 
+use futures::channel::mpsc;
 use gpui::{
     App, Application, Bounds, KeyBinding, Menu, MenuItem, SharedString, SystemMenuType,
-    TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, point,
-    prelude::*, px, size,
+    TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
+    actions, point, prelude::*, px, size,
 };
 use kil_term::Client;
 
@@ -305,9 +307,14 @@ fn serve(dir: &Path) {
 /// The session server that runs every pane's program, started if none runs. If it can't
 /// be, one on a thread of the app stands in, and jobs end when Kil quits.
 fn session_server(dir: &Path, notices: &mut Vec<SharedString>) -> Option<Arc<Client>> {
+    let began = Instant::now();
+    log::info!("session server: connecting, or starting one");
     let started = std::env::current_exe().and_then(|exe| Client::start(dir, &exe));
     let err = match started {
-        Ok(client) => return Some(Arc::new(client)),
+        Ok(client) => {
+            log::info!("session server: answered after {:?}", began.elapsed());
+            return Some(Arc::new(client));
+        }
         Err(err) => err,
     };
     log::error!("session server didn't start: {err}");
@@ -315,12 +322,61 @@ fn session_server(dir: &Path, notices: &mut Vec<SharedString>) -> Option<Arc<Cli
         format!("Kil's session server didn't start ({err}), so jobs will stop when Kil quits.")
             .into(),
     );
+    log::info!("session server: standing in on a thread of the app");
     let private = std::env::temp_dir().join(format!("kil-{}", std::process::id()));
     kil_term::server::serve_in_thread(&private)
         .and_then(|()| Client::connect(&private))
         .map(Arc::new)
         .inspect_err(|err| log::error!("no session server at all: {err}"))
         .ok()
+}
+
+/// The launch's slow path, kept off the first-paint path (DESIGN.md §6.4): the
+/// connect-or-launch and the first session list run on a background executor, and the
+/// panes — restored, adopted or one new tab — fill in when the answer lands. `clicks` are
+/// notifications clicked before there were panes, gone to once there are. Kil quits if
+/// no session server could be started at all, as when this ran before the window existed.
+fn connect_and_fill_in(
+    window: WindowHandle<Workspace>,
+    clicks: Option<mpsc::UnboundedReceiver<String>>,
+    restored: Option<restore::Restored>,
+    state_dir: PathBuf,
+    cx: &mut App,
+) {
+    let connected = cx.background_spawn(async move {
+        let mut found = Vec::new();
+        let answer = session_server(&state_dir, &mut found).map(|client| {
+            let listed = Instant::now();
+            let live = client.sessions();
+            log::info!(
+                "session server: listed its sessions in {:?}",
+                listed.elapsed()
+            );
+            (client, live)
+        });
+        (answer, found)
+    });
+    cx.spawn(async move |cx| {
+        let (answer, found) = connected.await;
+        let _ = cx.update(|cx| {
+            let Some((client, live)) = answer else {
+                // No session server at all, as when this was answered before the window
+                // existed: Kil quits.
+                cx.quit();
+                return;
+            };
+            let _ = window.update(cx, |workspace, window, cx| {
+                workspace.finish_startup(client, live, found, restored, window, cx);
+            });
+            // Once the panes exist, so a clicked notification finds its pane.
+            if let Some(clicks) = clicks {
+                let _ = window.update(cx, |_, window, cx| {
+                    Workspace::go_to_clicked_notifications(clicks, window, cx);
+                });
+            }
+        });
+    })
+    .detach();
 }
 
 /// Handles a command line that is not the GUI (`--help`, `--version`,
@@ -386,12 +442,7 @@ fn main() {
             || std::env::temp_dir().join("kil"),
             |store| store.dir().to_owned(),
         );
-        let Some(client) = session_server(&state_dir, &mut notices) else {
-            cx.quit();
-            return;
-        };
         register_app_actions(cx);
-        remote::init(cx);
         update::init(cx);
         let clicks = notify::init();
         // Settings alone doesn't keep the app alive.
@@ -428,16 +479,18 @@ fn main() {
             window_min_size: Some(size(px(480.), px(320.))),
             ..Default::default()
         };
+        // The window opens before the session server answers: connect-or-launch takes
+        // up to 3 s on a cold start (the server idle-exits after 5 s), and the panes fill
+        // in when the answer lands (DESIGN.md §6.4).
         let opened = cx.open_window(options, |window, cx| {
-            cx.new(|cx| Workspace::new(notices, client, store, restored, window, cx))
+            cx.new(|cx| Workspace::connecting(notices, store, window, cx))
         });
         match opened {
             Ok(window) => {
-                if let Some(clicks) = clicks {
-                    let _ = window.update(cx, |_, window, cx| {
-                        Workspace::go_to_clicked_notifications(clicks, window, cx);
-                    });
-                }
+                connect_and_fill_in(window, clicks, restored, state_dir, cx);
+                // The bridge comes up once the window is open: its key generation and
+                // file reads are off the first-paint path (DESIGN.md §6.4).
+                remote::init(cx);
             }
             Err(err) => {
                 log::error!("failed to open window: {err:#}");

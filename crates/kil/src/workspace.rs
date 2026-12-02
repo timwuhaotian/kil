@@ -737,8 +737,10 @@ pub struct Workspace {
     config: config::Stamp,
     pane_subscriptions: HashMap<EntityId, Subscription>,
     close_confirmed: bool,
-    /// The session server, which runs every pane's program (DESIGN.md §14).
-    client: Arc<Client>,
+    /// The session server, which runs every pane's program (DESIGN.md §14). None only
+    /// until the launch's connect answers: the window opens first (§6.4) and
+    /// [`Self::finish_startup`] fills the panes in when it lands.
+    client: Option<Arc<Client>>,
     /// Where the session is saved for the next launch; `None` saves nothing (tests).
     store: Option<Store>,
     /// The window is leaving: what the next launch reopens is saved, or (after the last tab
@@ -777,11 +779,12 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(
+    /// The window as it opens while the launch's connect-or-launch still runs on a
+    /// background executor: no panes yet (DESIGN.md §6.4). [`Self::finish_startup`] fills
+    /// them in when the session server answers.
+    pub fn connecting(
         notices: Vec<SharedString>,
-        client: Arc<Client>,
         store: Option<Store>,
-        restored: Option<Restored>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -839,7 +842,7 @@ impl Workspace {
             config: config::stamp(),
             pane_subscriptions: HashMap::new(),
             close_confirmed: false,
-            client,
+            client: None,
             store: None,
             ended: false,
             save_task: None,
@@ -866,32 +869,52 @@ impl Workspace {
             Self::settled(store, cx);
         }
         this.store = store;
-        let mut live: HashSet<String> = match this.client.sessions() {
+        this
+    }
+
+    /// Fills the panes in when the launch's connect-or-launch answers: reopens what the
+    /// last launch saved (DESIGN.md §4.9, §14.3) and opens a tab for any session no saved
+    /// tab claims, so a running job is never left out of sight. `notices` is what the
+    /// connect reported (a server that didn't start), `live` what the server runs.
+    pub(crate) fn finish_startup(
+        &mut self,
+        client: Arc<Client>,
+        live: io::Result<Vec<String>>,
+        notices: Vec<SharedString>,
+        restored: Option<Restored>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.client = Some(client);
+        self.notices.extend(notices);
+        let mut live: HashSet<String> = match live {
             Ok(ids) => ids.into_iter().collect(),
             Err(err) => {
-                this.notices
+                self.notices
                     .push(format!("Lost Kil's session server: {err}").into());
                 HashSet::new()
             }
         };
         let reopened =
-            restored.is_some_and(|restored| this.restore(restored, &mut live, window, cx));
-        this.adopt(live, window, cx);
-        if !reopened && this.tabs.is_empty() {
+            restored.is_some_and(|restored| self.restore(restored, &mut live, window, cx));
+        self.adopt(live, window, cx);
+        if !reopened && self.tabs.is_empty() {
             let cwd = cx.global::<Settings>().default_directory.clone();
-            this.open_tab(cwd, window, cx);
+            self.open_tab(cwd, window, cx);
         } else if !reopened {
-            this.activate(0, window, cx);
+            self.activate(0, window, cx);
         }
-        this.sync_blink(window, cx);
-        this.start_memory_watch(cx);
-        this.start_watchers_watch(cx);
-        this
+        self.sync_blink(window, cx);
+        self.start_memory_watch(cx);
+        self.start_watchers_watch(cx);
     }
 
     /// Opens a tab for each session the server runs that no saved tab claimed, e.g. after
     /// the layout was lost: a running job is never left out of sight (DESIGN.md §14.3).
     fn adopt(&mut self, live: HashSet<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let mut ids: Vec<_> = live
             .into_iter()
             .filter(|id| restore::is_valid_id(id))
@@ -903,7 +926,7 @@ impl Workspace {
                 attach: true,
                 ..Launch::default()
             };
-            self.push_tab(launch, window, cx);
+            self.push_tab(launch, &client, window, cx);
         }
     }
 
@@ -919,6 +942,9 @@ impl Workspace {
     ) -> bool {
         let Restored { saved, rerun } = restored;
         let store = self.store.clone();
+        let Some(client) = self.client.clone() else {
+            return false;
+        };
         self.sidebar_width = saved
             .sidebar_width
             .filter(|width| width.is_finite())
@@ -945,7 +971,7 @@ impl Workspace {
                     cwd: pane.cwd.map(PathBuf::from),
                     rerun: pane.command.filter(|_| rerun && !attach),
                 };
-                self.new_pane(launch, window, cx)
+                self.new_pane(launch, &client, window, cx)
             });
             let tree = PaneTree::from_shape(shape);
             let leaves = tree.leaves();
@@ -1090,7 +1116,12 @@ impl Workspace {
     /// that changed are taken if `all_screens`, or once [`SCREEN_INTERVAL`] has passed since
     /// they last were; until then they wait for a later save.
     fn snapshot(&mut self, all_screens: bool, cx: &mut Context<Self>) -> Option<Snapshot> {
-        let store = self.store.clone().filter(|_| !self.ended)?;
+        // Nothing is written before the panes are filled in: a save of the empty window
+        // would wipe the layout and screens the fill-in reopens (DESIGN.md §6.4).
+        let store = self
+            .store
+            .clone()
+            .filter(|_| !self.ended && self.client.is_some())?;
         let now = cx.background_executor().now();
         let screens_due = all_screens
             || self
@@ -1166,11 +1197,11 @@ impl Workspace {
     fn new_pane(
         &mut self,
         launch: Launch,
+        client: &Arc<Client>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalPane> {
-        let client = Arc::clone(&self.client);
-        let pane = cx.new(|cx| TerminalPane::new(launch, client, cx));
+        let pane = cx.new(|cx| TerminalPane::new(launch, client.clone(), cx));
         let subscription = cx.subscribe_in(&pane, window, Self::on_pane_event);
         self.pane_subscriptions
             .insert(pane.entity_id(), subscription);
@@ -1180,6 +1211,7 @@ impl Workspace {
     fn fresh_pane(
         &mut self,
         cwd: Option<PathBuf>,
+        client: &Arc<Client>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalPane> {
@@ -1188,22 +1220,33 @@ impl Workspace {
             cwd,
             ..Launch::default()
         };
-        self.new_pane(launch, window, cx)
+        self.new_pane(launch, client, window, cx)
     }
 
     fn open_tab(&mut self, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        // No server is connected yet while the launch's connect runs (§6.4); there is
+        // nothing to open a tab in until it answers.
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let launch = Launch {
             id: self.pane_ids.fresh(),
             cwd,
             ..Launch::default()
         };
-        self.push_tab(launch, window, cx);
+        self.push_tab(launch, &client, window, cx);
         self.activate(self.tabs.len() - 1, window, cx);
     }
 
     /// Adds a tab of one pane after the others, without selecting it.
-    fn push_tab(&mut self, launch: Launch, window: &mut Window, cx: &mut Context<Self>) {
-        let pane = self.new_pane(launch, window, cx);
+    fn push_tab(
+        &mut self,
+        launch: Launch,
+        client: &Arc<Client>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.new_pane(launch, client, window, cx);
         let id = TabId(self.next_tab);
         self.next_tab += 1;
         self.tabs
@@ -2044,8 +2087,11 @@ impl Workspace {
         let Some(target) = self.tabs.get(self.active).map(|tab| tab.focused.clone()) else {
             return;
         };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let cwd = target.read(cx).current_dir();
-        let pane = self.fresh_pane(cwd, window, cx);
+        let pane = self.fresh_pane(cwd, &client, window, cx);
         let tab = &mut self.tabs[self.active];
         if tab.tree.split(&target, axis, pane.clone(), Instant::now()) {
             tab.focused = pane.clone();
@@ -2165,7 +2211,9 @@ impl Workspace {
         for pane in self.all_panes() {
             pane.update(cx, |pane, _| pane.shutdown());
         }
-        if let Err(err) = self.client.stop_all() {
+        if let Some(client) = &self.client
+            && let Err(err) = client.stop_all()
+        {
             log::error!("stopping the jobs failed: {err}");
         }
     }
@@ -2535,7 +2583,10 @@ impl Workspace {
     /// publishing this window's tabs in the same round trip so a phone's roster mirrors
     /// the sidebar. The first round runs at once, not after an interval.
     fn start_watchers_watch(&mut self, cx: &mut Context<Self>) {
-        let client = Arc::clone(&self.client);
+        // Only ever started from `finish_startup`, which has just installed the client.
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         self.watchers_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let Ok(tabs) = this.update(cx, |this, cx| this.tab_descriptions(cx)) else {
@@ -4457,6 +4508,17 @@ impl Render for Workspace {
                     .h_full()
                     .bg(chrome.terminal_bg)
                     .children(content)
+                    .when(self.client.is_none(), |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(SPLIT_BUTTONS_HEIGHT + 16.))
+                                .left_3()
+                                .text_size(px(12.))
+                                .text_color(chrome.muted)
+                                .child("Connecting to Kil's session server…"),
+                        )
+                    })
                     .when(!self.tabs.is_empty(), |el| {
                         el.child(split_buttons(chrome, cx))
                     })
@@ -4516,8 +4578,12 @@ mod tests {
             cx.set_global(Settings::default());
             cx.bind_keys(text_field::bindings());
         });
-        let (workspace, cx) = cx.add_window_view(|window, cx| {
-            Workspace::new(Vec::new(), client, store, restored, window, cx)
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::connecting(Vec::new(), store, window, cx));
+        // The launch's connect answers, and the panes fill in, as they do in the app.
+        let live = client.sessions();
+        workspace.update_in(cx, |this, window, cx| {
+            this.finish_startup(client, live, Vec::new(), restored, window, cx);
         });
         // Rows grow in over `ROW_IN` of wall time; click them at full height.
         std::thread::sleep(motion::ROW_IN + Duration::from_millis(20));
@@ -6643,6 +6709,47 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_window_should_open_before_the_server_answers_and_fill_in_when_it_does(
+        cx: &mut TestAppContext,
+    ) {
+        let client = test_client();
+        let config = kil_term::SessionConfig::new(kil_term::GridSize {
+            rows: 24,
+            cols: 80,
+            cell_width: 8,
+            cell_height: 16,
+        });
+        drop(client.spawn("orphan-1", &config, |_| {}).unwrap());
+        let dir = scratch_dir("connecting");
+        let store = Store::at(dir.clone());
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            cx.set_global(Settings::default());
+            cx.bind_keys(text_field::bindings());
+        });
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            Workspace::connecting(Vec::new(), Some(store), window, cx)
+        });
+        // Open before the answer: no panes yet, and nothing saved — a save of the empty
+        // window would wipe the layout and screens the fill-in reopens.
+        assert_eq!(tab_count(&workspace, cx), 0);
+        workspace.read_with(cx, |this, _| assert!(this.client.is_none()));
+        workspace.update_in(cx, |this, _, cx| this.save_now(cx));
+        cx.run_until_parked();
+        assert!(!dir.join("session.toml").exists());
+        let live = client.sessions();
+        workspace.update_in(cx, |this, window, cx| {
+            this.finish_startup(Arc::clone(&client), live, Vec::new(), None, window, cx);
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        // The panes fill in: the session the server runs gets its own tab (DESIGN.md §14.3).
+        assert_eq!(tab_count(&workspace, cx), 1);
+        assert_eq!(started(&workspace, cx).0, "orphan-1");
+        client.stop_all().unwrap();
+    }
+
+    #[gpui::test]
     fn escape_should_close_the_row_menu(cx: &mut TestAppContext) {
         let (workspace, cx) = workspace(cx);
         click(cx, ROW, MouseButton::Right, 1);
@@ -6769,6 +6876,74 @@ mod tests {
         );
         cx.simulate_event(MouseUpEvent {
             position: outside,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+        });
+    }
+
+    #[gpui::test]
+    fn a_drag_that_stays_on_one_cell_should_not_dirty_the_pane_twice(cx: &mut TestAppContext) {
+        let (workspace, cx) = workspace(cx);
+        let pane = workspace.read_with(cx, |this, _| this.tabs[0].focused.clone());
+        wait_for(cx, |cx| pane.read_with(cx, |pane, _| pane.pid().is_some()));
+        cx.simulate_input("echo hello-selection\n");
+        let row = wait_for_row(cx, &pane, "hello-selection");
+        let updates =
+            |cx: &mut VisualTestContext| pane.read_with(cx, |pane, _| pane.select_updates);
+        // A point in a cell at a width fraction: a drag is deduped by cell and half, so every
+        // point below stays clear of the half's boundary at the cell's middle.
+        let at = |cx: &mut VisualTestContext, col: usize, frac: f32| {
+            pane.read_with(cx, |pane, _| {
+                let geometry = pane.geometry.expect("laid out");
+                point(
+                    geometry.origin.x + geometry.cell.width * col + geometry.cell.width * frac,
+                    geometry.origin.y + geometry.cell.height * row + geometry.cell.height * 0.5,
+                )
+            })
+        };
+        let start = at(cx, 1, 0.75);
+        cx.simulate_event(MouseDownEvent {
+            position: start,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        let after_press = updates(cx);
+        // Moves that all land in the press's cell and half: the platform sends them at
+        // pointer rate, far above the rate cells change, and none may dirty the pane.
+        for frac in [0.8, 0.85, 0.9] {
+            let position = at(cx, 1, frac);
+            cx.simulate_event(gpui::MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::none(),
+            });
+        }
+        assert_eq!(
+            updates(cx),
+            after_press,
+            "moves on the press's cell and half dirty nothing; the press already did"
+        );
+        // Entering another cell extends once, and stays at once while it holds.
+        let position = at(cx, 2, 0.75);
+        cx.simulate_event(gpui::MouseMoveEvent {
+            position,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::none(),
+        });
+        assert_eq!(updates(cx), after_press + 1, "a new cell extends once");
+        let position = at(cx, 2, 0.85);
+        cx.simulate_event(gpui::MouseMoveEvent {
+            position,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::none(),
+        });
+        assert_eq!(updates(cx), after_press + 1, "and only once");
+        let position = at(cx, 2, 0.75);
+        cx.simulate_event(MouseUpEvent {
+            position,
             button: MouseButton::Left,
             modifiers: Modifiers::none(),
             click_count: 1,

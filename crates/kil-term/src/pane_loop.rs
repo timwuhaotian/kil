@@ -141,14 +141,6 @@ pub(crate) fn spawn(
 /// Starts a loop for a session whose events a server owns: its sink drops every
 /// [`SessionEvent::Notify`] (server.rs's matches only `Ended`), so scanning the output for
 /// OSC 9/777 would be an O(bytes) pass for nothing (DESIGN.md §14.4).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "nothing calls it in production yet; the test below is its only caller until \
-                  session.rs starts server sessions through it"
-    )
-)]
 pub(crate) fn spawn_without_notifications(
     channel: Channel,
     term: Arc<FairMutex<Term<EventProxy>>>,

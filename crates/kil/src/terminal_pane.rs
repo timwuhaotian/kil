@@ -227,6 +227,9 @@ pub struct TerminalPane {
     /// The cell the last report named, so a drag the platform re-emits without moving sends
     /// nothing.
     last_cell: Option<(usize, usize)>,
+    /// The cell (and half) the selection drag last extended to, so a move that lands on it
+    /// again does nothing: moves come at pointer rate, far above the rate cells change.
+    select_cell: Option<ViewportCell>,
     /// The press that started this forwarding saw an active window: only then does a later
     /// inactive paint mean the window blurred (test windows are never active).
     pub(crate) forwarding_guarded: bool,
@@ -249,6 +252,10 @@ pub struct TerminalPane {
     /// How many times the grid was laid out: once per redraw of this pane's view.
     #[cfg(test)]
     pub(crate) layouts: usize,
+    /// How many times a press or move updated the selection, each dirtying the pane: a move
+    /// that lands on the cell the last one named does none.
+    #[cfg(test)]
+    pub(crate) select_updates: usize,
     _tasks: Vec<Task<()>>,
 }
 
@@ -269,7 +276,6 @@ impl TerminalPane {
             rerun,
             replay,
         } = launch;
-        let settings = cx.global::<Settings>();
         let mut config = SessionConfig::new(GridSize {
             rows: 24,
             cols: 80,
@@ -277,7 +283,7 @@ impl TerminalPane {
             cell_height: 16,
         });
         config.cwd.clone_from(&cwd);
-        config.scrollback_lines = settings.scrollback_lines;
+        config.scrollback_lines = cx.global::<Settings>().scrollback_lines;
         config.replay = replay;
         config.palette = cx.global::<Theme>().terminal.clone();
 
@@ -342,6 +348,7 @@ impl TerminalPane {
             selecting: false,
             forwarding: false,
             last_cell: None,
+            select_cell: None,
             forwarding_guarded: false,
             info: PaneInfo {
                 title: start
@@ -364,6 +371,8 @@ impl TerminalPane {
             screen_changed: false,
             #[cfg(test)]
             layouts: 0,
+            #[cfg(test)]
+            select_updates: 0,
             _tasks: tasks,
         }
     }
@@ -832,11 +841,17 @@ impl TerminalPane {
         }
         self.forwarding = false;
         self.last_cell = None;
+        // The drag starts at the press's cell: a move that stays on it extends nothing.
+        self.select_cell = Some(self.clamp_view(cell));
         // Shift-click extends the selection from its anchor instead of starting a new one.
         // Shift already bypassed the program above, so this never steals its drags.
         if event.modifiers.shift && session.selection_text().is_some() {
             session.update_selection(cell);
             self.selecting = true;
+            #[cfg(test)]
+            {
+                self.select_updates += 1;
+            }
             cx.notify();
             return;
         }
@@ -847,6 +862,10 @@ impl TerminalPane {
         };
         session.start_selection(kind, cell);
         self.selecting = true;
+        #[cfg(test)]
+        {
+            self.select_updates += 1;
+        }
         cx.notify();
     }
 
@@ -857,6 +876,17 @@ impl TerminalPane {
             cell.col.min(self.frame.cols.saturating_sub(1)),
             cell.row.min(self.frame.rows.saturating_sub(1)),
         )
+    }
+
+    /// The cell a selection move names: [`Self::clamp_cell`], with which half of it the
+    /// pointer is over, since that half moves the selection's end.
+    fn clamp_view(&self, cell: ViewportCell) -> ViewportCell {
+        let (col, row) = self.clamp_cell(cell);
+        ViewportCell {
+            row,
+            col,
+            right_half: cell.right_half,
+        }
     }
 
     /// A drag the program owns: its cell as a drag report, unless the pointer hasn't left the
@@ -897,35 +927,49 @@ impl TerminalPane {
 
     /// A selection drag, possibly past the pane's edge: the clamped cell extends the
     /// selection, and while the pointer is held outside, the viewport scrolls a few lines
-    /// per move so the selection keeps growing.
-    pub(crate) fn select_drag(&mut self, position: Point<Pixels>) {
+    /// per move so the selection keeps growing. Whether anything changed: a move that lands
+    /// on the cell (and half) the last one named does nothing at all — moves come at pointer
+    /// rate, far above the rate cells change.
+    pub(crate) fn select_drag(&mut self, position: Point<Pixels>) -> bool {
         let (Some(session), Some(geometry)) = (self.session.as_ref(), self.geometry) else {
-            return;
+            return false;
         };
         if self.frame.rows == 0 {
-            return;
+            return false;
         }
+        let mut changed = false;
         let top = geometry.origin.y;
         let bottom = geometry.origin.y + geometry.cell.height * cells(self.frame.rows);
         let margin = geometry.cell.height * 6.;
         if position.y < top {
             session.scroll(if position.y + margin < top { 3 } else { 1 });
+            // The scroll moved the grid under the pointer's cell, so its next move extends.
+            self.select_cell = None;
+            changed = true;
         } else if position.y > bottom {
             session.scroll(if position.y > bottom + margin { -3 } else { -1 });
+            self.select_cell = None;
+            changed = true;
         }
         if let Some(cell) = self.cell_at(position) {
-            let (col, row) = self.clamp_cell(cell);
-            session.update_selection(ViewportCell {
-                row,
-                col,
-                right_half: cell.right_half,
-            });
+            let cell = self.clamp_view(cell);
+            if self.select_cell != Some(cell) {
+                self.select_cell = Some(cell);
+                session.update_selection(cell);
+                #[cfg(test)]
+                {
+                    self.select_updates += 1;
+                }
+                changed = true;
+            }
         }
+        changed
     }
 
     /// The release of a selection drag.
     pub(crate) fn select_up(&mut self) {
         self.selecting = false;
+        self.select_cell = None;
     }
 
     /// A drag the program owns, ended without its release (the window blurred or the pane
@@ -946,18 +990,13 @@ impl TerminalPane {
         }
     }
 
-    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.forwarding {
-            if event.dragging() {
-                self.forward_drag(event.position, event.modifiers);
-            }
-            return;
+    /// A move during a drag the program owns. A selection drag is handled at window level
+    /// only (`TerminalElement::paint`), so it runs exactly once per move, wherever the
+    /// pointer is.
+    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, _: &mut Context<Self>) {
+        if self.forwarding && event.dragging() {
+            self.forward_drag(event.position, event.modifiers);
         }
-        if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
-            return;
-        }
-        self.select_drag(event.position);
-        cx.notify();
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -990,7 +1029,9 @@ impl TerminalPane {
         let Some(steps) = whole_lines(whole) else {
             return;
         };
-        let mode = session.input_mode();
+        // One terminal lock: the mode read and the scrollback move together, and a plain
+        // screen is scrolled by `pre_wheel` itself.
+        let mode = session.pre_wheel(steps);
         let notches = usize::try_from(steps.unsigned_abs()).unwrap_or(0);
         if mode.mouse_reporting() {
             // The program scrolls itself (e.g. Claude Code): it gets wheel events, as in xterm.
@@ -1006,8 +1047,6 @@ impl TerminalPane {
         } else if mode.alt_screen() && mode.alternate_scroll() {
             let arrow = keys::wheel_arrow(steps > 0, mode);
             session.write(arrow.repeat(notches));
-        } else {
-            session.scroll(steps);
         }
         cx.notify();
     }

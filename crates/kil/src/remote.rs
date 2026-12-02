@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use gpui::{App, Global};
+use gpui::{App, AppContext as _, Global};
 use kil_remote::{Bridge, Config};
 
 use crate::{restore, settings::Settings};
@@ -15,6 +15,8 @@ use crate::{restore, settings::Settings};
 #[derive(Default)]
 pub struct Remote {
     bridge: Option<Arc<Bridge>>,
+    /// A deferred start ([`start_deferred`]) is under way; see [`Self::landed`].
+    starting: bool,
 }
 
 impl Global for Remote {}
@@ -49,8 +51,27 @@ impl Remote {
     /// Stops the bridge: every phone hangs up, and the tunnel (`--public`)
     /// is closed rather than left behind.
     pub fn stop(&mut self) {
+        self.starting = false;
         if let Some(bridge) = self.bridge.take() {
             bridge.stop();
+        }
+    }
+
+    /// A [`Bridge::start`] under way on the background executor has finished: keep the
+    /// bridge if it is still the wanted one. A `stop` (or a `start`, which stops first)
+    /// while it ran drops it here and stops it, so a start that lost the race never
+    /// leaves a listener behind.
+    fn landed(&mut self, started: Result<Arc<Bridge>, String>) {
+        if !self.starting {
+            if let Ok(bridge) = started {
+                bridge.stop();
+            }
+            return;
+        }
+        self.starting = false;
+        match started {
+            Ok(bridge) => self.bridge = Some(bridge),
+            Err(err) => log::error!("Agent on Edge bridge did not auto-start: {err}"),
         }
     }
 }
@@ -72,10 +93,30 @@ pub fn bridge_config(settings: &Settings, public: bool, reset_pairing: bool) -> 
     })
 }
 
+/// Starts the bridge on a background executor, for the launch-time auto-start: the key
+/// generation and file reads in `Bridge::start` must not sit on the first-paint path
+/// (DESIGN.md §6.4). The Settings panel's own starts stay synchronous, so its toggle
+/// reports the outcome at once. [`Remote::stop`] while this is under way keeps the bridge
+/// off when it lands.
+fn start_deferred(config: &Config, cx: &mut App) {
+    cx.global_mut::<Remote>().starting = true;
+    let config = config.clone();
+    let started = cx.background_spawn(async move { Bridge::start(&config) });
+    cx.spawn(async move |cx| {
+        let started = started.await;
+        let _ = cx.update(|cx| {
+            cx.global_mut::<Remote>()
+                .landed(started.map_err(|err| format!("{err:#}")));
+        });
+    })
+    .detach();
+}
+
 /// Owns the bridge for the app's lifetime and stops it on quit, so a public
-/// tunnel never outlives Kil. Runs after `config::apply`; a remembered
-/// `remote_enabled` starts the bridge here, logging rather than crashing
-/// on failure (Settings shows the same error path when toggled by hand).
+/// tunnel never outlives Kil. Runs after `config::apply` and after the window
+/// is open; a remembered `remote_enabled` starts the bridge here, off the UI
+/// thread (`start_deferred`) and logging rather than crashing on failure
+/// (Settings shows the same error path when toggled by hand).
 pub fn init(cx: &mut App) {
     cx.set_global(Remote::default());
     let settings = if cx.has_global::<Settings>() {
@@ -85,11 +126,7 @@ pub fn init(cx: &mut App) {
     };
     if settings.remote_enabled {
         match bridge_config(&settings, settings.remote_public, false) {
-            Some(config) => {
-                if let Err(err) = cx.global_mut::<Remote>().start(&config) {
-                    log::error!("Agent on Edge bridge did not auto-start: {err}");
-                }
-            }
+            Some(config) => start_deferred(&config, cx),
             None => log::error!("Agent on Edge bridge did not auto-start: no session dir"),
         }
     }
@@ -138,5 +175,25 @@ mod tests {
         remote.stop();
         assert!(!remote.on());
         assert!(remote.bridge().is_none());
+    }
+
+    #[test]
+    fn a_deferred_start_should_stay_off_when_the_bridge_was_switched_off_while_it_ran() {
+        let dir = std::env::temp_dir().join(format!("kil-remote-deferred-{}", std::process::id()));
+        kil_term::server::serve_in_thread(&dir).unwrap();
+        // `starting` as `start_deferred` marks it.
+        let mut remote = Remote {
+            starting: true,
+            ..Default::default()
+        };
+        remote.stop();
+        remote.landed(Bridge::start(&config(&dir)).map_err(|err| format!("{err:#}")));
+        assert!(!remote.on(), "a cancelled start stays off");
+        assert!(remote.bridge().is_none());
+        // One that lands while it is still wanted comes on.
+        remote.starting = true;
+        remote.landed(Bridge::start(&config(&dir)).map_err(|err| format!("{err:#}")));
+        assert!(remote.on(), "a start that lands while wanted comes on");
+        remote.stop();
     }
 }

@@ -6,7 +6,7 @@ use std::{
     fs::{self, File, OpenOptions, Permissions},
     io::{self, ErrorKind},
     os::{
-        fd::AsFd,
+        fd::{AsFd, AsRawFd},
         unix::{
             fs::{OpenOptionsExt, PermissionsExt},
             net::{UnixListener, UnixStream},
@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread,
@@ -28,7 +28,7 @@ use crate::{
     child,
     events::SessionEvent,
     reaper,
-    session::Session,
+    session::{Session, SessionConfig},
     spawn, sys,
     wire::{self, Frame, MIN_PROTOCOL, PROTOCOL, SessionDesc, TabDesc},
 };
@@ -156,6 +156,12 @@ fn listen(dir: &Path) -> io::Result<Option<Listening>> {
     }
     let listener = UnixListener::bind(&socket)?;
     fs::set_permissions(&socket, Permissions::from_mode(0o600))?;
+    // Streamed sessions ride these sockets, and the kernel starts AF_UNIX sockets with
+    // 8 KiB buffers: raised before any accept, so every connection inherits them
+    // (DESIGN.md §14.4). A socket that cannot be sized still serves, just slower.
+    if let Err(err) = sys::set_socket_buffers(listener.as_raw_fd()) {
+        log::warn!("session server: cannot size the socket buffers: {err}");
+    }
     Ok(Some(Listening {
         listener,
         socket,
@@ -163,9 +169,60 @@ fn listen(dir: &Path) -> io::Result<Option<Listening>> {
     }))
 }
 
+/// A spawn in progress. Before the spawn ran outside the registry lock it held that lock
+/// the whole time, so an attach simply blocked behind it; a request that finds
+/// [`Entry::Spawning`] waits on this instead, with the same outcome and without stopping
+/// every other request (DESIGN.md §14.4).
+#[derive(Default)]
+struct Claim {
+    resolved: Mutex<bool>,
+    announced: Condvar,
+}
+
+impl Claim {
+    /// The spawn is over: whatever waits looks at the registry again and finds it as the
+    /// spawn left it.
+    fn resolve(&self) {
+        *self.resolved.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.announced.notify_all();
+    }
+
+    /// Blocks until [`Self::resolve`]. The registry lock must not be held.
+    fn wait(&self) {
+        let mut resolved = self.resolved.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*resolved {
+            resolved = self
+                .announced
+                .wait(resolved)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// What a registry slot holds: the id is taken before its session exists, then held by
+/// the live session.
+enum Entry {
+    /// `Session::spawn` runs on the connection that asked for this id. The claim is given
+    /// up when the session is installed, or comes out with nothing when the spawn ends
+    /// without one — an `Ended` arriving meanwhile takes the entry out first (a child
+    /// that died on arrival), so a session whose `Ended` is spent is never registered.
+    Spawning(Arc<Claim>),
+    Live(Session),
+}
+
+impl Entry {
+    /// The live session, if this slot holds one.
+    fn live(&self) -> Option<&Session> {
+        match self {
+            Self::Spawning(_) => None,
+            Self::Live(session) => Some(session),
+        }
+    }
+}
+
 /// Sessions by id. A generation tells a session apart from a later one with the same id.
 struct Registry {
-    sessions: Mutex<HashMap<String, (u64, Session)>>,
+    sessions: Mutex<HashMap<String, (u64, Entry)>>,
     /// The app's tabs as last published, in sidebar order; filtered to live sessions
     /// when a phone asks. Empty until the app publishes (e.g. no window is open).
     tabs: Mutex<Vec<TabDesc>>,
@@ -188,7 +245,7 @@ impl Registry {
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (u64, Session)>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (u64, Entry)>> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -293,10 +350,14 @@ impl Listening {
 }
 
 fn accept(stream: UnixStream, registry: &Arc<Registry>) {
-    // macOS hands out accepted sockets with the listener's O_NONBLOCK.
+    // macOS hands out accepted sockets with the listener's O_NONBLOCK. They also inherit
+    // its buffer sizes; set again here in case that ever stops being true (DESIGN.md §14.4).
     if let Err(err) = stream.set_nonblocking(false) {
         log::warn!("session server: cannot use a connection: {err}");
         return;
+    }
+    if let Err(err) = sys::set_socket_buffers(stream.as_raw_fd()) {
+        log::warn!("session server: cannot size a connection's buffers: {err}");
     }
     match sys::peer_uid(stream.as_fd()) {
         Ok(uid) if uid == sys::effective_uid() => {}
@@ -358,7 +419,7 @@ fn serve_client(mut stream: UnixStream, registry: &Arc<Registry>) -> io::Result<
                 let controlling = registry
                     .lock()
                     .iter()
-                    .filter(|(_, (_, session))| session.remote_active())
+                    .filter(|(_, (_, entry))| entry.live().is_some_and(Session::remote_active))
                     .map(|(id, _)| id.clone())
                     .collect();
                 wire::send(&mut stream, &Frame::Controlling(controlling))?;
@@ -370,50 +431,29 @@ fn serve_client(mut stream: UnixStream, registry: &Arc<Registry>) -> io::Result<
                 wire::send(&mut stream, &Frame::Stopped)?;
             }
             Frame::Spawn { id, config } => {
-                let generation = registry.generation.fetch_add(1, Ordering::AcqRel);
-                let weak = Arc::downgrade(registry);
-                let name = id.clone();
-                let ended = move |event| {
-                    if let (SessionEvent::Ended, Some(registry)) = (event, weak.upgrade()) {
-                        let mut sessions = registry.lock();
-                        if sessions.get(&name).is_some_and(|(g, _)| *g == generation) {
-                            sessions.remove(&name);
-                        }
-                        drop(sessions);
-                        registry.changed();
-                    }
+                stream = match spawn_in_served(stream, registry, id, &config, remote)? {
+                    Some(stream) => stream,
+                    None => return Ok(()),
                 };
-                let mut sessions = registry.lock();
-                if sessions.contains_key(&id) {
-                    drop(sessions);
-                    wire::send(&mut stream, &Frame::Failed(format!("{id} already runs")))?;
-                    continue;
-                }
-                match Session::spawn(&config, ended) {
-                    Ok(session) => {
-                        wire::send(&mut stream, &Frame::Attached(session.identity()))?;
-                        session.attach(stream, remote);
-                        sessions.insert(id, (generation, session));
-                        return Ok(());
-                    }
-                    Err(err) => {
-                        drop(sessions);
-                        let message = match std::error::Error::source(&err) {
-                            Some(source) => format!("{err}: {source}"),
-                            None => err.to_string(),
-                        };
-                        wire::send(&mut stream, &Frame::Failed(message))?;
-                    }
-                }
             }
             Frame::Attach { id } => {
-                let sessions = registry.lock();
-                if let Some((_, session)) = sessions.get(&id) {
-                    wire::send(&mut stream, &Frame::Attached(session.identity()))?;
-                    session.attach(stream, remote);
-                    return Ok(());
+                // A spawn in progress holds its id: waited out here exactly as this
+                // blocked on the registry lock while the spawn held that.
+                loop {
+                    let claim = {
+                        let sessions = registry.lock();
+                        match sessions.get(&id) {
+                            Some((_, Entry::Live(session))) => {
+                                wire::send(&mut stream, &Frame::Attached(session.identity()))?;
+                                session.attach(stream, remote);
+                                return Ok(());
+                            }
+                            Some((_, Entry::Spawning(claim))) => Arc::clone(claim),
+                            None => break,
+                        }
+                    };
+                    claim.wait();
                 }
-                drop(sessions);
                 wire::send(&mut stream, &Frame::Missing)?;
             }
             other => {
@@ -424,13 +464,109 @@ fn serve_client(mut stream: UnixStream, registry: &Arc<Registry>) -> io::Result<
     }
 }
 
+/// A `Spawn` on a served connection: the id is claimed, the session is spawned with the
+/// registry lock released, and the stream is handed to it. Back as `Some(stream)` when the
+/// spawn was refused or failed — a `Failed` frame went out and the connection serves on —
+/// and `None` when the session took the stream (DESIGN.md §14.4).
+fn spawn_in_served(
+    mut stream: UnixStream,
+    registry: &Arc<Registry>,
+    id: String,
+    config: &SessionConfig,
+    remote: bool,
+) -> io::Result<Option<UnixStream>> {
+    let generation = registry.generation.fetch_add(1, Ordering::AcqRel);
+    let weak = Arc::downgrade(registry);
+    let name = id.clone();
+    let ended = move |event| {
+        if let (SessionEvent::Ended, Some(registry)) = (event, weak.upgrade()) {
+            let mut sessions = registry.lock();
+            if sessions.get(&name).is_some_and(|(g, _)| *g == generation) {
+                sessions.remove(&name);
+            }
+            drop(sessions);
+            registry.changed();
+        }
+    };
+    // The id is claimed before the spawn and taken over by the session when
+    // it lands: the fork, exec and replay parse run without the registry
+    // lock, so k panes restoring at once no longer queue behind each other
+    // (DESIGN.md §14.4). A second spawn of the id finds the claim and is
+    // refused exactly as it found the locked map before.
+    let claim = Arc::new(Claim::default());
+    let mut sessions = registry.lock();
+    if sessions.contains_key(&id) {
+        drop(sessions);
+        wire::send(&mut stream, &Frame::Failed(format!("{id} already runs")))?;
+        return Ok(Some(stream));
+    }
+    sessions.insert(
+        id.clone(),
+        (generation, Entry::Spawning(Arc::clone(&claim))),
+    );
+    drop(sessions);
+    match Session::spawn_served(config, ended) {
+        Ok(session) => {
+            let mut sessions = registry.lock();
+            // An `Ended` that took the claim while spawning (a child that
+            // died on arrival) must not be undone: its `Ended` is spent, so
+            // a session installed now would stay listed for good. The client
+            // is still handed its mirror, which ends as the session did.
+            let ours = sessions
+                .get(&id)
+                .is_some_and(|(g, entry)| *g == generation && matches!(entry, Entry::Spawning(_)));
+            let delivered = wire::send(&mut stream, &Frame::Attached(session.identity()));
+            if delivered.is_ok() {
+                session.attach(stream, remote);
+            }
+            if ours {
+                if delivered.is_ok() {
+                    sessions.insert(id, (generation, Entry::Live(session)));
+                } else {
+                    // The client went away before it heard back; the drop
+                    // ends the session and its `Ended` finds nothing here.
+                    sessions.remove(&id);
+                }
+            }
+            drop(sessions);
+            claim.resolve();
+            delivered?;
+            Ok(None)
+        }
+        Err(err) => {
+            // A spawn that failed before its loop started emits no `Ended`,
+            // so the claim comes out here (one whose loop ran is cleaned up
+            // by its `Ended` already).
+            let mut sessions = registry.lock();
+            if sessions
+                .get(&id)
+                .is_some_and(|(g, entry)| *g == generation && matches!(entry, Entry::Spawning(_)))
+            {
+                sessions.remove(&id);
+            }
+            drop(sessions);
+            claim.resolve();
+            let message = match std::error::Error::source(&err) {
+                Some(source) => format!("{err}: {source}"),
+                None => err.to_string(),
+            };
+            wire::send(&mut stream, &Frame::Failed(message))?;
+            Ok(Some(stream))
+        }
+    }
+}
+
 /// Sessions with more than one client: the app holds one per pane it shows, so any
 /// extra is a watcher.
 fn watched(registry: &Registry) -> Vec<String> {
     registry
         .lock()
         .iter()
-        .filter(|(_, (_, session))| session.attached_clients() > 1)
+        .filter(|(_, (_, entry))| {
+            entry
+                .live()
+                .is_some_and(|session| session.attached_clients() > 1)
+        })
         .map(|(id, _)| id.clone())
         .collect()
 }
@@ -440,14 +576,30 @@ fn roster(registry: &Registry) -> Vec<SessionDesc> {
     registry
         .lock()
         .iter()
-        .map(|(id, (_, session))| SessionDesc {
-            id: id.clone(),
-            title: session.title().unwrap_or_default(),
-            cwd: session
-                .cwd()
-                .map(|cwd| cwd.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            busy: session.is_busy(),
+        .map(|(id, (_, entry))| {
+            let Some(session) = entry.live() else {
+                // A spawn still starting: no title or directory is known yet and no job
+                // runs in it (wire.rs takes empty strings for unknown).
+                return SessionDesc {
+                    id: id.clone(),
+                    title: String::new(),
+                    cwd: String::new(),
+                    busy: false,
+                };
+            };
+            // One probe per session: `cwd` and `is_busy` would each ask the kernel for
+            // the foreground process, and Describe names every pane.
+            let foreground = session.foreground();
+            let busy = foreground.as_ref().is_some_and(|process| !process.is_shell);
+            SessionDesc {
+                id: id.clone(),
+                title: session.title().unwrap_or_default(),
+                cwd: session
+                    .cwd_from(foreground)
+                    .map(|cwd| cwd.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                busy,
+            }
         })
         .collect()
 }

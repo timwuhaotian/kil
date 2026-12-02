@@ -221,6 +221,52 @@ pub(crate) fn peer_uid(socket: BorrowedFd<'_>) -> io::Result<u32> {
     Ok(uid)
 }
 
+/// Socket buffer size for the server's connections. macOS gives `AF_UNIX` sockets 8 KiB
+/// each way, which paces a streaming session one small read+write at a time; one pane
+/// loop pass reads 64 KiB (DESIGN.md §5.4, §14.4), and a buffer of that size lets a
+/// whole pass's output out per write.
+const SOCKET_BUFFER_BYTES: c_int = 64 << 10;
+
+/// Raises `fd`'s send and receive buffers to [`SOCKET_BUFFER_BYTES`]. Callers pass a
+/// descriptor that outlives the call.
+pub(crate) fn set_socket_buffers(fd: RawFd) -> io::Result<()> {
+    let len = libc::socklen_t::try_from(size_of::<c_int>()).unwrap_or_default();
+    for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        let value = SOCKET_BUFFER_BYTES;
+        // SAFETY: setsockopt reads `len` bytes of the live `value` and touches only `fd`.
+        cvt(unsafe {
+            libc::setsockopt(fd, libc::SOL_SOCKET, option, (&raw const value).cast(), len)
+        })?;
+    }
+    Ok(())
+}
+
+/// The send and receive buffer sizes the kernel reports for `fd`, in bytes. Callers pass
+/// a descriptor that outlives the call.
+pub(crate) fn socket_buffers(fd: RawFd) -> io::Result<(usize, usize)> {
+    Ok((
+        socket_buffer(fd, libc::SO_SNDBUF)?,
+        socket_buffer(fd, libc::SO_RCVBUF)?,
+    ))
+}
+
+fn socket_buffer(fd: RawFd, option: c_int) -> io::Result<usize> {
+    let mut value: c_int = 0;
+    let mut len = libc::socklen_t::try_from(size_of::<c_int>()).unwrap_or_default();
+    // SAFETY: getsockopt writes at most `len` bytes of an integer through `value` and
+    // touches only `fd`; `len` is updated to what was written.
+    cvt(unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            option,
+            (&raw mut value).cast(),
+            &raw mut len,
+        )
+    })?;
+    Ok(value.try_into().unwrap_or_default())
+}
+
 pub(crate) fn effective_uid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() }

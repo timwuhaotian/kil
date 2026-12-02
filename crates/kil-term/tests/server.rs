@@ -5,9 +5,12 @@ mod common;
 
 use std::{
     io::{Read, Write},
-    os::unix::{fs::PermissionsExt, net::UnixStream},
+    os::{
+        fd::AsRawFd,
+        unix::{fs::PermissionsExt, net::UnixStream},
+    },
     path::PathBuf,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::Duration,
 };
 
@@ -450,6 +453,38 @@ fn the_socket_should_be_private_and_vanish_when_idle() {
 }
 
 #[test]
+fn sockets_should_have_their_buffers_raised_past_the_default() {
+    // macOS starts AF_UNIX sockets with 8 KiB send and receive buffers, which paces a
+    // streaming session one small read+write at a time (DESIGN.md §14.4). The pair
+    // proves the readback of the setsockopt the server does; the server runs on a thread
+    // of this process in tests, so its own raised sockets show up among the open
+    // descriptors.
+    let (mine, theirs) = UnixStream::pair().unwrap();
+    diagnostics::set_socket_buffers(mine.as_raw_fd()).unwrap();
+    let (send, recv) = diagnostics::socket_buffers(mine.as_raw_fd()).unwrap();
+    assert!(
+        send >= 65536 && recv >= 65536,
+        "send {send}, receive {recv}"
+    );
+    drop((mine, theirs));
+
+    let dir = std::env::temp_dir().join(format!("kil-srv-{}-buffers", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    server::serve_in_thread(&dir).unwrap();
+    // Held so the server keeps its sockets while they are looked for.
+    let _held = UnixStream::connect(server::socket_path(&dir)).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            diagnostics::open_fds().unwrap().into_iter().any(|fd| {
+                diagnostics::socket_buffers(fd)
+                    .is_ok_and(|(send, recv)| send >= 65536 && recv >= 65536)
+            })
+        }),
+        "the server's sockets keep the 8 KiB default"
+    );
+}
+
+#[test]
 fn the_server_should_exit_once_its_last_session_and_client_are_gone() {
     let (dir, client) = server("last");
     spawn(&client, "a-1", &sh("exec /bin/sleep 600")).close();
@@ -469,6 +504,87 @@ fn spawn_should_paint_the_replay_before_the_program_output() {
     assert!(wait_for_text(&session, "NEW"));
     let text = screen(&session);
     assert!(text.find("OLD") < text.find("NEW"), "{text}");
+    client.stop_all().unwrap();
+}
+
+#[test]
+fn a_spawn_should_claim_its_id_before_the_session_is_installed() {
+    // The spawn runs its fork, exec and replay parse without the registry lock (k panes
+    // restoring at once no longer queue behind each other), and claims its id before any
+    // of that. A second spawn of the id is refused exactly as before, and a client that
+    // attaches while the spawn still runs waits for it, as it waited on the lock
+    // (DESIGN.md §14.4).
+    let (_dir, client) = server("claim");
+    let client = Arc::new(client);
+    let mut config = sh("exec /bin/sleep 600");
+    // A big replay keeps the spawn (and its window) slow; every assert below holds
+    // whether or not the window is hit.
+    config.replay = vec![b'x'; 8 << 20];
+    let spawner = {
+        let (client, config) = (Arc::clone(&client), config);
+        std::thread::spawn(move || client.spawn("a-1", &config, |_| {}))
+    };
+    // The claim is in the list before the spawn is done.
+    assert!(wait_until(Duration::from_secs(20), || client
+        .sessions()
+        .is_ok_and(|ids| ids.iter().any(|id| id == "a-1"))));
+    let Err(refused) = client
+        .spawn("a-1", &sh("exit 0"), |_| {})
+        .map_err(|err| err.to_string())
+    else {
+        panic!("a second spawn of a claimed id must be refused");
+    };
+    assert!(refused.contains("already runs"), "{refused}");
+    // An attach that finds the claim waits the spawn out and gets the session.
+    let attached = client.attach("a-1", 1_000, |_| {}).unwrap();
+    assert!(attached.is_some());
+    let session = spawner.join().unwrap().unwrap();
+    assert_eq!(client.sessions().unwrap(), ["a-1"]);
+    drop((session, attached));
+    client.stop_all().unwrap();
+}
+
+#[test]
+fn a_session_that_dies_at_once_should_leave_nothing_behind() {
+    // A child can exit before the spawn hands its session over: its `Ended` then finds
+    // the spawn's claim and takes it out, and a session whose `Ended` is spent is never
+    // installed — it would stay listed for good. The id comes free for the next spawn.
+    let (_dir, client) = server("dies");
+    for _ in 0..10 {
+        drop(spawn(&client, "a-1", &sh("exit 0")));
+        assert!(
+            wait_until(Duration::from_secs(5), || client
+                .sessions()
+                .is_ok_and(|ids| ids.is_empty())),
+            "the ended session stayed in the registry"
+        );
+    }
+}
+
+#[test]
+fn notifications_should_reach_a_client_through_the_server() {
+    // The server's own loop does not scan for OSC 9/777 — its sink drops them — so the
+    // scan runs where the pane is shown, in the mirror feed of the client, with the same
+    // memchr pass as for a local session (DESIGN.md §14.4).
+    let (_dir, client) = server("notify");
+    let (tx, rx) = mpsc::channel();
+    let session = client
+        .spawn(
+            "a-1",
+            &sh("printf '\\033]9;Done\\aOK'; exec /bin/sleep 600"),
+            move |event| {
+                let _ = tx.send(event);
+            },
+        )
+        .unwrap();
+    assert!(wait_for_text(&session, "OK"));
+    assert!(
+        std::iter::from_fn(|| rx.recv_timeout(Duration::from_secs(5)).ok()).any(|event| matches!(
+            event,
+            SessionEvent::Notify(notification) if notification.body == "Done"
+        )),
+        "the notification is picked out of the mirror's feed"
+    );
     client.stop_all().unwrap();
 }
 

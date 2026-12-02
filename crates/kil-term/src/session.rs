@@ -3,6 +3,7 @@
 use std::{
     borrow::Cow,
     ffi::OsString,
+    io,
     mem::size_of,
     os::unix::net::UnixStream,
     path::PathBuf,
@@ -312,14 +313,50 @@ pub(crate) fn term_config(scrollback_lines: usize) -> TermConfig {
     }
 }
 
+/// How [`Session::start`] brings a session's I/O thread up: [`pane_loop::spawn`] scans
+/// the output for OSC 9/777 notifications, [`pane_loop::spawn_without_notifications`]
+/// skips the scan for a sink that drops them.
+type StartLoop = fn(
+    Channel,
+    Arc<FairMutex<Term<EventProxy>>>,
+    EventProxy,
+    Pty,
+    Palette,
+    Arc<AtomicUsize>,
+    Arc<Mutex<RemoteState>>,
+) -> io::Result<()>;
+
 impl Session {
-    /// Starts `config.program` on a new PTY. `sink` receives events on the PTY thread.
+    /// Starts `config.program` on a new PTY. `sink` receives events on the PTY thread,
+    /// and the output is scanned for OSC 9/777 notifications beside the parser.
     ///
     /// # Errors
     /// When the PTY, the child or the event loop cannot be created.
     pub fn spawn(
         config: &SessionConfig,
         sink: impl Fn(SessionEvent) + Send + Sync + 'static,
+    ) -> Result<Self, SpawnError> {
+        Self::start(config, sink, pane_loop::spawn)
+    }
+
+    /// Starts `config.program` for the session server: like [`Self::spawn`], but the
+    /// output is not scanned for notifications. The server's sink drops every
+    /// [`SessionEvent::Notify`] (it matches only `Ended`), and the app's mirror feed
+    /// scans what it is sent (DESIGN.md §14.4).
+    ///
+    /// # Errors
+    /// When the PTY, the child or the event loop cannot be created.
+    pub(crate) fn spawn_served(
+        config: &SessionConfig,
+        sink: impl Fn(SessionEvent) + Send + Sync + 'static,
+    ) -> Result<Self, SpawnError> {
+        Self::start(config, sink, pane_loop::spawn_without_notifications)
+    }
+
+    fn start(
+        config: &SessionConfig,
+        sink: impl Fn(SessionEvent) + Send + Sync + 'static,
+        start_loop: StartLoop,
     ) -> Result<Self, SpawnError> {
         let size = config.size.clamped();
         let channel = Channel::new().map_err(SpawnError::EventLoop)?;
@@ -328,17 +365,23 @@ impl Session {
         let shell = ProcIdentity::capture(pid);
         let events = EventProxy::new(Box::new(sink), size, Role::Local);
         events.attach(channel.sender());
-        let mut term = Term::new(term_config(config.scrollback_lines), &size, events.clone());
-        // Before the PTY thread starts, so the program's first output lands after it.
-        transcript::replay(&mut term, &config.replay);
-        let term = Arc::new(FairMutex::new(term));
+        let term = Arc::new(FairMutex::new(Term::new(
+            term_config(config.scrollback_lines),
+            &size,
+            events.clone(),
+        )));
+        // Under the new term's own lock, before the PTY thread starts, so the program's
+        // first output lands after the replay and nothing contends for the lock yet. On
+        // the server this runs outside the registry lock (server.rs), where a restore's
+        // parse must never hold up another pane's spawn.
+        transcript::replay(&mut *term.lock(), &config.replay);
         let pty = Pty::new(master, child, events.clone());
         let io = channel.sender();
         let clients = Arc::new(AtomicUsize::new(0));
         let remote = Arc::new(Mutex::new(RemoteState::default()));
         // Detached on purpose: the thread ends on Shutdown or child exit and drops the PTY
         // itself, so nothing ever joins (and blocks on) it.
-        pane_loop::spawn(
+        start_loop(
             channel,
             Arc::clone(&term),
             events.clone(),
@@ -471,10 +514,12 @@ impl Session {
         self.events.title()
     }
 
-    /// Where the pane is working: the foreground process's directory, else the shell's own
-    /// (server side, best-effort).
-    pub(crate) fn cwd(&self) -> Option<PathBuf> {
-        self.foreground()
+    /// Where the pane is working: the probed process's directory, else the shell's own
+    /// (server side, best-effort). The probe is taken by the caller because a roster row
+    /// needs [`Self::is_busy`]'s fact from the same one, and each probe walks the kernel
+    /// (DESIGN.md §5.2).
+    pub(crate) fn cwd_from(&self, foreground: Option<ForegroundProcess>) -> Option<PathBuf> {
+        foreground
             .and_then(|process| process.cwd)
             .or_else(|| self.shell_cwd())
     }
@@ -506,6 +551,19 @@ impl Session {
     #[must_use]
     pub fn pre_key(&self) -> InputMode {
         let (mode, changed) = prepare_for_key(&mut self.term.lock());
+        if changed {
+            self.events.mark_dirty();
+        }
+        mode
+    }
+
+    /// Reads input encoding and moves the view for a wheel notch under one terminal lock:
+    /// the notch scrolls the viewport unless the program scrolls itself (mouse reporting,
+    /// or the alternate screen with alternate scroll), in which case the caller reports it
+    /// and nothing moves here.
+    #[must_use]
+    pub fn pre_wheel(&self, lines: i32) -> InputMode {
+        let (mode, changed) = prepare_for_wheel(&mut self.term.lock(), lines);
         if changed {
             self.events.mark_dirty();
         }
@@ -659,6 +717,15 @@ fn prepare_for_key<T: EventListener>(term: &mut Term<T>) -> (InputMode, bool) {
     }
     let selected = term.selection.take().is_some();
     (mode, scrolled || selected)
+}
+
+fn prepare_for_wheel<T: EventListener>(term: &mut Term<T>, lines: i32) -> (InputMode, bool) {
+    let mode = InputMode(*term.mode());
+    if mode.mouse_reporting() || (mode.alt_screen() && mode.alternate_scroll()) {
+        return (mode, false);
+    }
+    term.scroll_display(Scroll::Delta(lines));
+    (mode, true)
 }
 
 fn grid_point(term: &Term<EventProxy>, cell: ViewportCell) -> (Point, Side) {

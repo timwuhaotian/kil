@@ -141,4 +141,22 @@ pub mod diagnostics {
     pub fn signal_is_default(signal: c_int) -> bool {
         sys::signal_is_default(signal)
     }
+
+    /// The kernel's socket buffer sizes of `fd`, in bytes: `(send, receive)`. The server
+    /// raises them past the `AF_UNIX` default (DESIGN.md §14.4).
+    ///
+    /// # Errors
+    /// If `fd` is not a socket.
+    pub fn socket_buffers(fd: RawFd) -> io::Result<(usize, usize)> {
+        sys::socket_buffers(fd)
+    }
+
+    /// Raises `fd`'s socket buffers to what the server gives its connections
+    /// (DESIGN.md §14.4), for a test to check the readback against.
+    ///
+    /// # Errors
+    /// If `fd` is not a socket.
+    pub fn set_socket_buffers(fd: RawFd) -> io::Result<()> {
+        sys::set_socket_buffers(fd)
+    }
 }
