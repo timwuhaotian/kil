@@ -7197,3 +7197,82 @@ mod tests {
         assert!(!pane.read_with(cx, |pane, _| pane.forwarding));
     }
 }
+
+/// gpui's cached views (`vendor/gpui/KIL.md`): a view nested under a cached view (each sidebar
+/// row under the sidebar) may be skipped for a frame while its parent replays, then reused when
+/// the parent rebuilds. It must not replay ranges that frame skipped over.
+#[cfg(test)]
+mod cached_view_tests {
+    use gpui::{AnyView, StyleRefinement, TestAppContext};
+
+    use super::*;
+
+    struct Leaf;
+    impl Render for Leaf {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().child("leaf")
+        }
+    }
+
+    struct Middle(Entity<Leaf>);
+    impl Render for Middle {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .child(AnyView::from(self.0.clone()).cached(StyleRefinement::default().size_full()))
+        }
+    }
+
+    /// Lays out `lines` lines of its own before the cached middle view, so the leaf's place in
+    /// the frame's line list moves when `lines` changes; they float, so the middle view's
+    /// bounds (part of its cache key) never move.
+    struct Root {
+        lines: usize,
+        middle: Entity<Middle>,
+    }
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .relative()
+                .child(
+                    div()
+                        .absolute()
+                        .children((0..self.lines).map(|i| div().child(format!("line {i}")))),
+                )
+                .child(
+                    AnyView::from(self.middle.clone())
+                        .cached(StyleRefinement::default().size_full()),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn a_nested_cached_view_survives_a_frame_its_parent_replayed(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| {
+            let leaf = cx.new(|_| Leaf);
+            let middle = cx.new(|_| Middle(leaf));
+            Root { lines: 10, middle }
+        });
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+        };
+        draw(cx);
+        // The root drops its lines; the middle view replays whole and the leaf is not visited,
+        // so the leaf's record still points at line 10 of the first frame.
+        window
+            .update(cx, |root, _, cx| {
+                root.lines = 0;
+                cx.notify();
+            })
+            .unwrap();
+        draw(cx);
+        // The middle view rebuilds; the leaf, not notified, would reuse its record.
+        window
+            .update(cx, |root, _, cx| {
+                root.middle.update(cx, |_, cx| cx.notify());
+            })
+            .unwrap();
+        draw(cx);
+    }
+}

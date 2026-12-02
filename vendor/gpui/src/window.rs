@@ -915,6 +915,9 @@ pub struct Window {
     pub(crate) needs_present: Rc<Cell<bool>>,
     pub(crate) last_input_timestamp: Rc<Cell<Instant>>,
     pub(crate) refreshing: bool,
+    /// Modified for Kil: frames drawn so far. A cached view's recorded ranges index the frame
+    /// it was drawn in, and only the frame right after may replay them (`view.rs`).
+    pub(crate) drawn_frames: u64,
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
@@ -1333,6 +1336,7 @@ impl Window {
             needs_present,
             last_input_timestamp,
             refreshing: false,
+            drawn_frames: 0,
             activation_observers: SubscriberSet::new(),
             focus: None,
             focus_enabled: true,
@@ -2037,6 +2041,8 @@ impl Window {
         let previous_window_active = self.rendered_frame.window_active;
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
         self.next_frame.clear();
+        // Modified for Kil: see `drawn_frames`.
+        self.drawn_frames += 1;
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
 

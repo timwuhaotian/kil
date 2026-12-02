@@ -109,6 +109,20 @@ Every changed place is marked `Modified for Kil`:
 - `src/view.rs`: `AnyView`'s prepaint and paint no longer wrap the rebuild in
   `window.refreshing`.
 
+What the cascade also guaranteed: a cached view replays the ranges it recorded in the frame
+it was last drawn, and those index *that* frame alone. A view replayed whole inside its cached
+parent (a row while the sidebar replays) keeps its element state but is never visited, so its
+ranges go stale; when the parent next rebuilds, the row would replay indices of a frame two
+draws back — out of bounds (the `reuse_layouts` slice panic Kil 0.1.1 crashed with) or, worse,
+in bounds and someone else's primitives, input handlers and dispatch nodes. Now every cached
+view stamps the frame its ranges belong to and replays them only in the very next frame;
+otherwise it rebuilds. A row therefore re-renders once on the first sidebar rebuild after a
+quiet frame, and replays on every frame after that.
+
+- `src/window.rs`: `drawn_frames`, counted at the end of every `draw`.
+- `src/view.rs`: `AnyViewState::drawn_in`, set when the ranges are recorded and checked
+  before they are replayed.
+
 ## The change: a window says whether it is showing
 
 Kil pauses work that only feeds what a window shows (its memory figures, DESIGN.md §5.2) while

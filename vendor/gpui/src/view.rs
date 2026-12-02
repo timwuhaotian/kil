@@ -11,6 +11,10 @@ use std::rc::Rc;
 use std::{any::TypeId, fmt, ops::Range};
 
 struct AnyViewState {
+    /// Modified for Kil: `Window::drawn_frames` when the ranges below were recorded. They index
+    /// that frame alone: a view replayed whole inside its cached parent keeps its state but is
+    /// not visited, so its ranges go stale, and must not be reused once the parent rebuilds.
+    drawn_in: u64,
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
     cache_key: ViewCacheKey,
@@ -210,6 +214,7 @@ impl Element for AnyView {
                         && element_state.cache_key.text_style == text_style
                         && !window.dirty_views.contains(&self.entity_id())
                         && !window.refreshing
+                        && element_state.drawn_in + 1 == window.drawn_frames
                     {
                         let prepaint_start = window.prepaint_index();
                         window.reuse_prepaint(element_state.prepaint_range.clone());
@@ -217,6 +222,7 @@ impl Element for AnyView {
                             .extend_accessed(&element_state.accessed_entities);
                         let prepaint_end = window.prepaint_index();
                         element_state.prepaint_range = prepaint_start..prepaint_end;
+                        element_state.drawn_in = window.drawn_frames;
 
                         return (None, element_state);
                     }
@@ -239,6 +245,7 @@ impl Element for AnyView {
                     (
                         Some(element),
                         AnyViewState {
+                            drawn_in: window.drawn_frames,
                             accessed_entities,
                             prepaint_range: prepaint_start..prepaint_end,
                             paint_range: PaintIndex::default()..PaintIndex::default(),
