@@ -19,6 +19,8 @@ polling.workspace = true
 libc.workspace = true
 log.workspace = true
 thiserror.workspace = true
+# The notification scan skips to the escapes before it looks for OSC introducers.
+memchr = "2"
 
 [lints]
 workspace = true

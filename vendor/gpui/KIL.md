@@ -1,9 +1,34 @@
 # gpui 0.2.2, as Kil uses it
 
 This is [gpui](https://crates.io/crates/gpui) 0.2.2 (Apache-2.0, see `LICENSE-APACHE`) from
-crates.io, with one change of Kil's (and a fix for newer Rust, below). The root `Cargo.toml` puts it in place of the published
+crates.io, with changes of Kil's (a fix for newer Rust, below, and trimmed default features),
+as noted below. The root `Cargo.toml` puts it in place of the published
 crate with `[patch.crates-io]`. The examples were left out, and so were their `[[example]]`
 entries in `Cargo.toml`.
+
+## The manifest change: defaults for a macOS-only fork
+
+Upstream's default features are `font-kit`, `wayland`, `x11`, `windows-manifest`. Kil runs on
+macOS only, and the `wayland`/`x11` features enable root-level optional dependencies
+(`blade-graphics`, `blade-macros`, `blade-util`, `bytemuck`) — unlike the rest of their dep
+lists, which are `cfg`-gated to Linux — so a plain `cargo build` of Kil compiled blade's whole
+tree for a renderer whose module is only reached with `macos-blade` or on Linux.
+`windows-manifest` only picks build.rs's Windows resource path, which never runs off Windows.
+
+The defaults are now just `font-kit` (the macOS text system's rasterizer).
+`crates/kil/Cargo.toml`'s dev-dependencies still enable `test-support`, which re-enables
+`wayland`/`x11` (and the blade tree) for test builds — harmless on macOS, and it can't be
+avoided: `test-support` lists them.
+
+`image` is `default-features = false` with `bmp`, `gif`, `jpeg`, `png`, `tiff` and `webp` —
+exactly the codecs `src/elements/img.rs` and `src/platform.rs`'s clipboard `to_image_data`
+decode on macOS (macOS's pasteboard probe tries Png/Jpeg/Tiff/Webp/Gif/Bmp). Upstream's
+`default-formats` also pulled `avif` (`ravif` → the `rav1e` AV1 encoder), `exr`, `rayon` and
+other codecs nothing in gpui can reach.
+
+Every changed place is marked `Modified for Kil`:
+
+- `Cargo.toml`: `[features] default` and `[dependencies.image]`.
 
 ## The change: frames stop while a window has nothing to draw
 
@@ -34,8 +59,26 @@ Every changed place is marked `Modified for Kil`:
 Besides, `src/taffy.rs` types two float literals (`0.0_f32`, `1.0_f32`): as a path dependency
 gpui's warnings show, and Rust 1.94 warns that the untyped ones will become an error.
 
+## The change: shaped lines share the text they were given
+
+GPUI's line-layout cache is keyed on the text (its bytes), the font size and the font runs, so
+re-shaping an unchanged line hits it. `WindowTextSystem::layout_line` still wrapped `&str` into
+a fresh `SharedString` before asking the cache, though — an allocation per call even on a hit.
+Kil's terminal calls `shape_line` on every row of a pane whenever any part of it changes, and a
+full-screen TUI changes most rows per frame, so that allocation was paid hundreds of times a
+frame (DESIGN.md §5.3).
+
+Now `shape_line` lays out through `layout_shared`, which signs the cache with the caller's
+`SharedString`: a hit allocates nothing, and a miss clones one `Arc` instead of copying the
+text. The font-run building moved into `extend_font_runs`, so both entry points still key the
+layout cache on the same font, color, underline and strikethrough boundaries. The changed places
+are marked `Modified for Kil`:
+
+- `src/text_system.rs`: `layout_shared`, `extend_font_runs`, and `shape_line` calling it.
+
 ## Updating gpui
 
 Copy the new version's crate from `~/.cargo/registry/src/*/gpui-<version>` here, without
-`examples/` and its `[[example]]` entries, and carry the change over by searching the old copy
-for `Modified for Kil`. Then measure idle CPU again as DESIGN.md §6.4 describes.
+`examples/` and its `[[example]]` entries, and carry the changes over by searching the old copy
+for `Modified for Kil` — including the two in `Cargo.toml` (`[features] default` and
+`[dependencies.image]`). Then measure idle CPU again as DESIGN.md §6.4 describes.

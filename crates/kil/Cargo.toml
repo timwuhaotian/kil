@@ -22,12 +22,16 @@ async-io = "2"
 block2.workspace = true
 env_logger.workspace = true
 futures.workspace = true
-image = "0.25"
+# qr.rs builds a RenderImage by hand from RgbaImage pixels; no codec is needed. gpui's own
+# image dep enables the codecs its Image element decodes (see vendor/gpui/Cargo.toml).
+image = { version = "0.25", default-features = false }
 log.workspace = true
 objc2.workspace = true
 objc2-foundation.workspace = true
 objc2-user-notifications.workspace = true
-qrcode = "0.13"
+# qr.rs only reads QrCode::to_colors()/width(); the renderers are unused. Defaults pull the
+# svg renderer and a second copy of `image` (0.24) for no caller.
+qrcode = { version = "0.13", default-features = false }
 serde.workspace = true
 toml.workspace = true
 

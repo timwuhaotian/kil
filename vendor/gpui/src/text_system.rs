@@ -394,7 +394,10 @@ impl WindowTextSystem {
             });
         }
 
-        let layout = self.layout_line(&text, font_size, runs, force_width);
+        // Modified for Kil: lay out from the caller's `SharedString`, so a cache hit (e.g. a
+        // terminal row that did not change since the last frame) allocates nothing, and a miss
+        // clones one `Arc` instead of copying the text into a fresh `SharedString`.
+        let layout = self.layout_shared(&text, font_size, runs, force_width);
 
         ShapedLine {
             layout,
@@ -539,12 +542,51 @@ impl WindowTextSystem {
         runs: &[TextRun],
         force_width: Option<Pixels>,
     ) -> Arc<LineLayout> {
+        let mut font_runs = self.font_runs_pool.lock().pop().unwrap_or_default();
+        self.extend_font_runs(&mut font_runs, runs);
+
+        let layout = self.line_layout_cache.layout_line(
+            &SharedString::new(text),
+            font_size,
+            &font_runs,
+            force_width,
+        );
+
+        self.font_runs_pool.lock().push(font_runs);
+
+        layout
+    }
+
+    /// The body of [`Self::shape_line`]: Modified for Kil, it signs the layout cache with the
+    /// caller's [`SharedString`] instead of one rebuilt from `&str`, so a hit allocates nothing
+    /// and a miss clones the caller's `Arc` (see `layout_line` for the owned-text path).
+    fn layout_shared(
+        &self,
+        text: &SharedString,
+        font_size: Pixels,
+        runs: &[TextRun],
+        force_width: Option<Pixels>,
+    ) -> Arc<LineLayout> {
+        let mut font_runs = self.font_runs_pool.lock().pop().unwrap_or_default();
+        self.extend_font_runs(&mut font_runs, runs);
+
+        let layout = self
+            .line_layout_cache
+            .layout_line(text, font_size, &font_runs, force_width);
+
+        self.font_runs_pool.lock().push(font_runs);
+
+        layout
+    }
+
+    /// Fills `font_runs` from `runs`: a new font, or a color, underline or strikethrough
+    /// change, starts a run — what the layout cache keys on.
+    fn extend_font_runs(&self, font_runs: &mut Vec<FontRun>, runs: &[TextRun]) {
         let mut last_run = None::<&TextRun>;
         let mut last_font: Option<FontId> = None;
-        let mut font_runs = self.font_runs_pool.lock().pop().unwrap_or_default();
         font_runs.clear();
 
-        for run in runs.iter() {
+        for run in runs {
             let decoration_changed = if let Some(last_run) = last_run
                 && last_run.color == run.color
                 && last_run.underline == run.underline
@@ -572,17 +614,6 @@ impl WindowTextSystem {
                 });
             }
         }
-
-        let layout = self.line_layout_cache.layout_line(
-            &SharedString::new(text),
-            font_size,
-            &font_runs,
-            force_width,
-        );
-
-        self.font_runs_pool.lock().push(font_runs);
-
-        layout
     }
 }
 

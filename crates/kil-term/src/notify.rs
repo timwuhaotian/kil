@@ -28,23 +28,16 @@ impl Scanner {
     pub(crate) fn scan(&mut self, bytes: &[u8]) -> Vec<Notification> {
         let mut found = Vec::new();
         let input: Vec<u8>;
-        let mut rest: &[u8] = if self.carry.is_empty() {
+        let rest: &[u8] = if self.carry.is_empty() {
             bytes
         } else {
             input = [self.carry.as_slice(), bytes].concat();
             self.carry.clear();
             &input
         };
-        while let Some(start) = find(rest, b"\x1b]") {
+        let mut from = 0;
+        while let Some(start) = find_introducer(rest, from) {
             let after = &rest[start + 2..];
-            if !(after.starts_with(b"9;")
-                || after.starts_with(b"777;")
-                || b"9;".starts_with(after)
-                || b"777;".starts_with(after))
-            {
-                rest = &rest[start + 2..];
-                continue;
-            }
             let Some((payload, used)) = terminated(after) else {
                 if rest.len() - start <= MAX_CARRY {
                     self.carry = rest[start..].to_vec();
@@ -54,13 +47,38 @@ impl Scanner {
             if let Some(notification) = parse(payload) {
                 found.push(notification);
             }
-            rest = &after[used..];
+            // `used` stops before a bare ESC ending the payload, so that ESC is examined
+            // again as the start of the next introducer, exactly as before.
+            from = start + 2 + used;
         }
         if rest.last() == Some(&0x1b) {
             self.carry = vec![0x1b];
         }
         found
     }
+}
+
+/// The next `ESC ] 9 ;` or `ESC ] 777 ;` at or after `from` in `rest`.
+///
+/// The whole read is walked by `memchr` for escapes only; each escape costs a compare against
+/// `]` and the introducer, so plain output (the bulk of a session's bytes) costs one vectorized
+/// pass instead of a window compare per byte.
+fn find_introducer(rest: &[u8], from: usize) -> Option<usize> {
+    memchr::memchr_iter(0x1b, &rest[from..])
+        .map(|offset| from + offset)
+        .find(|&at| is_introducer(&rest[at + 1..]))
+}
+
+/// `] 9 ;` or `] 777 ;` after an `ESC`, complete or as much of one as this read got
+/// (`]`, `] 9`, `] 777`): a cut-off start is matched so the next read can finish it.
+fn is_introducer(after: &[u8]) -> bool {
+    let Some(introducer) = after.strip_prefix(b"]") else {
+        return false;
+    };
+    introducer.starts_with(b"9;")
+        || introducer.starts_with(b"777;")
+        || b"9;".starts_with(introducer)
+        || b"777;".starts_with(introducer)
 }
 
 /// The payload before the first BEL or `ESC \`, and how many bytes it took with its end.
@@ -96,14 +114,10 @@ fn parse(payload: &[u8]) -> Option<Notification> {
     })
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     fn one(title: &str, body: &str) -> Vec<Notification> {
@@ -111,6 +125,55 @@ mod tests {
             title: title.into(),
             body: body.into(),
         }]
+    }
+
+    /// The scan this replaced: a `windows(2)` walk for `ESC ]` over every byte. Kept as the
+    /// oracle the memchr scan must match byte for byte.
+    #[derive(Default)]
+    struct OldScanner {
+        carry: Vec<u8>,
+    }
+
+    impl OldScanner {
+        fn scan(&mut self, bytes: &[u8]) -> Vec<Notification> {
+            let mut found = Vec::new();
+            let input: Vec<u8>;
+            let mut rest: &[u8] = if self.carry.is_empty() {
+                bytes
+            } else {
+                input = [self.carry.as_slice(), bytes].concat();
+                self.carry.clear();
+                &input
+            };
+            while let Some(start) = rest
+                .windows(2)
+                .position(|window| window == b"\x1b]".as_slice())
+            {
+                let after = &rest[start + 2..];
+                if !(after.starts_with(b"9;")
+                    || after.starts_with(b"777;")
+                    || b"9;".starts_with(after)
+                    || b"777;".starts_with(after))
+                {
+                    rest = &rest[start + 2..];
+                    continue;
+                }
+                let Some((payload, used)) = terminated(after) else {
+                    if rest.len() - start <= MAX_CARRY {
+                        self.carry = rest[start..].to_vec();
+                    }
+                    return found;
+                };
+                if let Some(notification) = parse(payload) {
+                    found.push(notification);
+                }
+                rest = &after[used..];
+            }
+            if rest.last() == Some(&0x1b) {
+                self.carry = vec![0x1b];
+            }
+            found
+        }
     }
 
     #[test]
@@ -162,5 +225,205 @@ mod tests {
         );
         assert_eq!(scanner.carry, Vec::new());
         assert_eq!(scanner.scan(b"\x07\x1b]9;ok\x07"), one("", "ok"));
+    }
+
+    #[test]
+    fn a_cut_off_introducer_leads_the_next_read() {
+        // The part of an introducer a read ends inside, how to continue it, and what the
+        // joined sequence must find.
+        let cases: [(&[u8], &[u8], &str, &str); 6] = [
+            (b"\x1b]", b"9;front body\x07", "", "front body"),
+            (
+                b"\x1b]7",
+                b"77;notify;t for title;b\x07",
+                "t for title",
+                "b",
+            ),
+            (
+                b"\x1b]77",
+                b"7;notify;t for title;b\x07",
+                "t for title",
+                "b",
+            ),
+            (
+                b"\x1b]777",
+                b";notify;t for title;b\x07",
+                "t for title",
+                "b",
+            ),
+            (
+                b"\x1b]777;",
+                b"notify;t for title;b\x07",
+                "t for title",
+                "b",
+            ),
+            (b"\x1b]9", b";front body\x07", "", "front body"),
+        ];
+        for (partial, completion, title, body) in cases {
+            let mut scanner = Scanner::default();
+            // Bytes before the cut-off sequence must not ride along in the carry.
+            let first_read = [b"plain output".as_slice(), partial].concat();
+            assert_eq!(scanner.scan(&first_read), Vec::new(), "{partial:?}");
+            assert_eq!(
+                scanner.carry,
+                partial.to_vec(),
+                "carry holds only the cut-off introducer {partial:?}"
+            );
+            assert_eq!(
+                scanner.scan(completion),
+                one(title, body),
+                "completing {partial:?}"
+            );
+            assert_eq!(scanner.carry, Vec::new());
+        }
+    }
+
+    #[test]
+    fn an_escape_at_the_end_of_a_read_waits_for_its_next_byte() {
+        // A lone ESC might start an OSC; the byte after it decides, and that byte is still
+        // unseen when the read ends on the ESC.
+        let mut scanner = Scanner::default();
+        assert_eq!(scanner.scan(b"idle\x1b"), Vec::new());
+        assert_eq!(scanner.carry, b"\x1b".to_vec());
+        // `>` is not the OSC introducer `]`: the bytes were never a sequence.
+        assert_eq!(scanner.scan(b">"), Vec::new());
+        assert_eq!(scanner.carry, Vec::new());
+
+        // When it is `]`, the sequence starts.
+        let mut scanner = Scanner::default();
+        assert_eq!(scanner.scan(b"idle\x1b"), Vec::new());
+        assert_eq!(scanner.scan(b"]9;late\x07"), one("", "late"));
+
+        // A payload ending on ESC waits for the byte that tells `ESC \` from a bare ESC
+        // terminator; either way the notification arrives.
+        let mut scanner = Scanner::default();
+        assert_eq!(scanner.scan(b"\x1b]9;tail\x1b"), Vec::new());
+        assert_eq!(scanner.carry, b"\x1b]9;tail\x1b".to_vec());
+        assert_eq!(scanner.scan(b">"), one("", "tail"));
+        let mut scanner = Scanner::default();
+        assert_eq!(scanner.scan(b"\x1b]9;tail\x1b"), Vec::new());
+        assert_eq!(scanner.scan(b"\\"), one("", "tail"));
+    }
+
+    #[test]
+    fn an_escape_ends_the_payload_and_its_follower_stays_text() {
+        // A bare ESC terminates the payload; the byte after it is not consumed and is
+        // examined as the start of whatever comes next.
+        let mut scanner = Scanner::default();
+        assert_eq!(
+            scanner.scan(b"\x1b]9;ab\x1b>cd\x1b]9;ef\x07"),
+            [one("", "ab"), one("", "ef")].concat()
+        );
+    }
+
+    #[test]
+    fn an_introducer_split_at_any_byte_still_finds_its_notification() {
+        let bytes = b"pre\x1b]777;notify;split;across\x07post\x1b]9;second\x07";
+        for cut in 0..=bytes.len() {
+            let mut scanner = Scanner::default();
+            let mut found = scanner.scan(&bytes[..cut]);
+            found.extend(scanner.scan(&bytes[cut..]));
+            assert_eq!(
+                found,
+                [one("split", "across"), one("", "second")].concat(),
+                "cut at {cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_memchr_scan_matches_the_old_windows_walk() {
+        let buffers: [&[u8]; 12] = [
+            b"plain output, no escapes",
+            b"hi\x1b]9;killi: Done\x07there",
+            b"\x1b]777;notify;killi;Done\x1b\\",
+            b"\x1b]0;title\x07\x1b]52;c;aGk=\x07\x1b[31mred\x1b[0m\x1b]11;?\x1b\\",
+            b"\x1b]99;kitty\x07",
+            b"\x1b\x1b]9;adjacent escapes\x07",
+            b"\x1b]junk between\x1b]9;then found\x07",
+            b"a\x1b\x1b]777;notify;x;y\x07z",
+            b"\x1b]9;ab\x1b>cd\x1b]9;ef\x07",
+            b"side\x1b]9;unterminated",
+            b"ends on an escape\x1b",
+            b"\x1b]777;notify;only title",
+        ];
+        for buffer in buffers {
+            let mut old = OldScanner::default();
+            let mut new = Scanner::default();
+            assert_eq!(new.scan(buffer), old.scan(buffer), "{buffer:?} in one read");
+            assert_eq!(new.carry, old.carry, "{buffer:?} carry");
+
+            for cut in 0..=buffer.len() {
+                let mut old = OldScanner::default();
+                let mut new = Scanner::default();
+                let mut old_found = old.scan(&buffer[..cut]);
+                old_found.extend(old.scan(&buffer[cut..]));
+                let mut new_found = new.scan(&buffer[..cut]);
+                new_found.extend(new.scan(&buffer[cut..]));
+                assert_eq!(new_found, old_found, "{buffer:?} split at {cut}");
+                assert_eq!(new.carry, old.carry, "{buffer:?} split at {cut} carry");
+            }
+
+            let mut old = OldScanner::default();
+            let mut new = Scanner::default();
+            let mut old_found = Vec::new();
+            let mut new_found = Vec::new();
+            for byte in buffer {
+                old_found.extend(old.scan(std::slice::from_ref(byte)));
+                new_found.extend(new.scan(std::slice::from_ref(byte)));
+            }
+            assert_eq!(new_found, old_found, "{buffer:?} byte by byte");
+            assert_eq!(new.carry, old.carry, "{buffer:?} byte by byte carry");
+        }
+    }
+
+    #[test]
+    fn a_notification_dense_64_kib_read_scans_in_one_pass() {
+        // Realistic output: SGR-heavy text with an OSC 9 every few KiB. Equivalence of the
+        // scan is covered elsewhere; the measurements printed here (run with `--nocapture`)
+        // are the buffer pair the prefilter was measured on.
+        fn time(scan: &mut dyn FnMut(&[u8]), bytes: &[u8]) -> Duration {
+            const ROUNDS: u32 = 20;
+            let started = Instant::now();
+            for _ in 0..ROUNDS {
+                scan(bytes);
+            }
+            started.elapsed() / ROUNDS
+        }
+
+        let pattern = b"quick brown fox, \x1b[32mgreen\x1b[0m; ";
+        let mut buffer = Vec::with_capacity(64 * 1024);
+        let mut expected = Vec::new();
+        while buffer.len() + pattern.len() + 65 + 14 <= 64 * 1024 {
+            buffer.extend_from_slice(pattern);
+            buffer.extend_from_slice(&[b'\n'; 64]);
+            buffer.extend_from_slice(b"\x1b]9;benchmark\x07");
+            expected.extend(one("", "benchmark"));
+        }
+        while buffer.len() < 64 * 1024 {
+            buffer.push(b'.');
+        }
+        assert_eq!(Scanner::default().scan(&buffer), expected);
+
+        let mut plain = b"plain shell output, no escapes here; ".repeat(64 * 1024 / 38 + 1);
+        plain.truncate(64 * 1024);
+        assert_eq!(Scanner::default().scan(&plain), Vec::new());
+
+        let mut old_scan = |bytes: &[u8]| {
+            let mut scanner = OldScanner::default();
+            scanner.scan(bytes);
+        };
+        let mut new_scan = |bytes: &[u8]| {
+            let mut scanner = Scanner::default();
+            scanner.scan(bytes);
+        };
+        eprintln!(
+            "64KiB scan (dense: SGR + OSC every few KiB; plain: no escapes): \
+             dense old {:?} new {:?}, plain old {:?} new {:?}",
+            time(&mut old_scan, &buffer),
+            time(&mut new_scan, &buffer),
+            time(&mut old_scan, &plain),
+            time(&mut new_scan, &plain),
+        );
     }
 }

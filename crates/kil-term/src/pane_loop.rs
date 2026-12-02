@@ -42,14 +42,16 @@ use crate::{
 const CLIENT_TOKEN: usize = 2;
 /// Bytes parsed per terminal lock, so the UI's snapshots are not starved.
 const MAX_LOCKED_READ: usize = 64 << 10;
-/// Bytes read before the loop goes back to the poller, so input and commands keep flowing.
-const MAX_READ: usize = 1 << 20;
+/// Bytes read before the loop goes back to the poller, so input and commands keep flowing:
+/// they are drained only at the loop top, so a small cap bounds how long a keystroke can
+/// queue behind a program's flood.
+const MAX_READ: usize = 256 << 10;
 /// A client with this much live output waiting is dropped: it fell too far behind
 /// to catch up, and the program must never wait for a terminal (DESIGN.md
 /// §14.4). A dropped app reattaches with the full state. Well above one read's worth, so
 /// a burst read in one go can't sink a client that keeps up; the state an attach starts
 /// with doesn't count (see [`Client::grace`]).
-const CLIENT_HIGH_WATER: usize = 4 * MAX_READ;
+const CLIENT_HIGH_WATER: usize = 4 << 20;
 /// A client that takes nothing for this long while output waits is dropped, so a stopped
 /// or hung app never stalls the program. It reattaches with the full state.
 const CLIENT_STALL: Duration = Duration::from_secs(2);
@@ -58,6 +60,12 @@ const CLIENT_STALL: Duration = Duration::from_secs(2);
 const REDRAW_NUDGE: Duration = Duration::from_millis(30);
 /// Time to send a closing client what is queued for it, e.g. the exit status.
 const FLUSH_ON_EXIT: Duration = Duration::from_millis(200);
+/// Room left on top of a client's whole state when it attaches: the ≤64 KiB Output frames
+/// carry headers, and a phone is sent the palette right after.
+const ATTACH_MARGIN: usize = OUTPUT_CHUNK;
+/// Capacity a client's output Vec shrinks back to after a state stream has been flushed:
+/// four output chunks, more than one read pass can queue.
+const OUTPUT_FLOOR: usize = OUTPUT_CHUNK * 4;
 
 pub(crate) enum Command {
     Input(Cow<'static, [u8]>),
@@ -125,23 +133,37 @@ pub(crate) fn spawn(
     clients: Arc<AtomicUsize>,
     remote: Arc<Mutex<RemoteState>>,
 ) -> io::Result<()> {
-    let pane_loop = PaneLoop {
-        poller: Arc::clone(&channel.sender.poller),
-        rx: channel.rx,
-        pty,
-        term,
-        events,
-        parser: Processor::new(),
-        notifications: crate::notify::Scanner::default(),
-        writes: VecDeque::new(),
-        writing: 0,
-        interest: Event::readable(READ_WRITE_TOKEN),
-        clients: Vec::new(),
-        attached: clients,
-        remote,
-        nudge: None,
-        palette,
-    };
+    let mut pane_loop = PaneLoop::new(channel, term, events, pty, palette, clients, remote);
+    pane_loop.notifications = Some(crate::notify::Scanner::default());
+    start(pane_loop)
+}
+
+/// Starts a loop for a session whose events a server owns: its sink drops every
+/// [`SessionEvent::Notify`] (server.rs's matches only `Ended`), so scanning the output for
+/// OSC 9/777 would be an O(bytes) pass for nothing (DESIGN.md §14.4).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "nothing calls it in production yet; the test below is its only caller until \
+                  session.rs starts server sessions through it"
+    )
+)]
+pub(crate) fn spawn_without_notifications(
+    channel: Channel,
+    term: Arc<FairMutex<Term<EventProxy>>>,
+    events: EventProxy,
+    pty: Pty,
+    palette: Palette,
+    clients: Arc<AtomicUsize>,
+    remote: Arc<Mutex<RemoteState>>,
+) -> io::Result<()> {
+    start(PaneLoop::new(
+        channel, term, events, pty, palette, clients, remote,
+    ))
+}
+
+fn start(pane_loop: PaneLoop) -> io::Result<()> {
     thread::Builder::new()
         .name("kil-pane".into())
         .spawn(move || pane_loop.run())
@@ -155,8 +177,9 @@ struct PaneLoop {
     term: Arc<FairMutex<Term<EventProxy>>>,
     events: EventProxy,
     parser: Processor<StdSyncHandler>,
-    /// Picks OSC 9 and 777 notifications out of the output, which the parser drops.
-    notifications: crate::notify::Scanner,
+    /// Picks OSC 9 and 777 notifications out of the output, which the parser drops; `None`
+    /// when the sink drops them all (a server session), so the scan is skipped.
+    notifications: Option<crate::notify::Scanner>,
     /// Input for the program; `writing` bytes of the front one are already written.
     writes: VecDeque<Cow<'static, [u8]>>,
     writing: usize,
@@ -165,6 +188,10 @@ struct PaneLoop {
     /// Every attached client: the Kil window's mirror feed, a phone, a test.
     /// Output is fanned out to all of them; input is taken from any.
     clients: Vec<Client>,
+    /// Frames read from the clients in one pass, and paired with whose client each was;
+    /// kept here so a pass allocates no Vecs of its own.
+    fresh: Vec<Frame>,
+    frames: Vec<(Frame, bool)>,
     /// How many are attached, for the server's `Watching` reply.
     attached: Arc<AtomicUsize>,
     /// The phone's presence, for the server's `Controlling` reply.
@@ -182,6 +209,37 @@ enum Stop {
 }
 
 impl PaneLoop {
+    fn new(
+        channel: Channel,
+        term: Arc<FairMutex<Term<EventProxy>>>,
+        events: EventProxy,
+        pty: Pty,
+        palette: Palette,
+        clients: Arc<AtomicUsize>,
+        remote: Arc<Mutex<RemoteState>>,
+    ) -> Self {
+        let Channel { sender, rx } = channel;
+        Self {
+            poller: Arc::clone(&sender.poller),
+            rx,
+            pty,
+            term,
+            events,
+            parser: Processor::new(),
+            notifications: None,
+            writes: VecDeque::new(),
+            writing: 0,
+            interest: Event::readable(READ_WRITE_TOKEN),
+            clients: Vec::new(),
+            fresh: Vec::new(),
+            frames: Vec::new(),
+            attached: clients,
+            remote,
+            nudge: None,
+            palette,
+        }
+    }
+
     fn run(mut self) {
         if let Err(err) = self
             .pty
@@ -323,8 +381,10 @@ impl PaneLoop {
                 let mut term = self.term.lock();
                 self.parser.advance(&mut *term, bytes);
             }
-            for notification in self.notifications.scan(bytes) {
-                self.events.emit(SessionEvent::Notify(notification));
+            if let Some(scanner) = &mut self.notifications {
+                for notification in scanner.scan(bytes) {
+                    self.events.emit(SessionEvent::Notify(notification));
+                }
             }
             synced = self.parser.sync_bytes_count();
             for client in &mut self.clients {
@@ -421,15 +481,14 @@ impl PaneLoop {
 
     fn attach(&mut self, stream: UnixStream, remote: bool) -> io::Result<()> {
         stream.set_nonblocking(true)?;
-        let (bytes, alt) = {
-            let mut term = self.term.lock();
-            let title = self.events.title();
-            let alt = term
-                .mode()
-                .contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
-            (state::render(&mut term, title.as_deref()), alt)
-        };
+        // The state is copied out in bands and encoded after the lock is released
+        // (DESIGN.md §14.5), so the parser keeps running alongside.
+        let title = self.events.title();
+        let (bytes, alt) = state::render(&self.term, title.as_deref());
         let mut client = Client::new(stream, remote);
+        // One allocation for the whole state: the ≤64 KiB Output frames would otherwise
+        // double the Vec six or seven times on the way to a few megabytes.
+        client.out.reserve(bytes.len() + ATTACH_MARGIN);
         client.queue_output(&bytes);
         // A whole scrollback can be megabytes: what the client starts with is not falling
         // behind, so only the output after it counts toward the high-water mark.
@@ -473,24 +532,26 @@ impl PaneLoop {
     /// if any of them asked to close the session. A client that went away is
     /// dropped on its own.
     fn serve_clients(&mut self, event: Event) -> bool {
-        let mut fresh = Vec::new();
-        let mut frames: Vec<(Frame, bool)> = Vec::new();
+        self.fresh.clear();
+        self.frames.clear();
         let mut i = 0;
         while i < self.clients.len() {
             let client = &mut self.clients[i];
-            let alive = (!event.readable || client.receive(&mut fresh))
+            let alive = (!event.readable || client.receive(&mut self.fresh))
                 && (!event.writable || client.flush().is_ok());
             // Honored even from a client going away: its last frame may be `Close`.
             // Whose input it was matters too: a phone's reads as driving the session.
-            frames.extend(fresh.drain(..).map(|frame| (frame, client.remote)));
+            self.frames
+                .extend(self.fresh.drain(..).map(|frame| (frame, client.remote)));
             if alive {
                 i += 1;
             } else {
                 self.drop_client(i, false);
             }
         }
+        let mut frames = std::mem::take(&mut self.frames);
         let mut close = false;
-        for (frame, remote) in frames {
+        for (frame, remote) in frames.drain(..) {
             match frame {
                 Frame::Input(bytes) => {
                     if remote {
@@ -504,6 +565,7 @@ impl PaneLoop {
                 other => log::warn!("unexpected frame from client: {other:?}"),
             }
         }
+        self.frames = frames;
         close
     }
 
@@ -677,7 +739,137 @@ impl Client {
         if self.sent == self.out.len() {
             self.out.clear();
             self.sent = 0;
+            // An attach leaves its whole state's capacity behind for the session's life;
+            // a client that keeps up carries at most one read pass in it (DESIGN.md §14.4).
+            if self.out.capacity() > OUTPUT_FLOOR * 2 {
+                self.out.shrink_to(OUTPUT_FLOOR);
+            }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, time::Duration};
+
+    use alacritty_terminal::{grid::Dimensions, index::Column};
+
+    use super::*;
+    use crate::{
+        events::Role,
+        session::{Program, SessionConfig, term_config},
+    };
+
+    const SIZE: GridSize = GridSize {
+        rows: 24,
+        cols: 80,
+        cell_width: 8,
+        cell_height: 16,
+    };
+
+    /// A child printing an OSC 9 (a notification) and then some text, and exiting.
+    const OSC_9: &str = "printf '\\033]9;Done\\aOK'; exit 0";
+
+    /// Runs `script` on a PTY through the pane loop, scanning notifications or not; the
+    /// terminal and the events the loop emitted come back for reading.
+    fn run(
+        script: &str,
+        notifications: bool,
+    ) -> (
+        Arc<FairMutex<Term<EventProxy>>>,
+        mpsc::Receiver<SessionEvent>,
+    ) {
+        let channel = Channel::new().expect("poller");
+        let mut config = SessionConfig::new(SIZE);
+        config.program = Program::Command {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+        };
+        let crate::spawn::Spawned { master, child, .. } =
+            crate::spawn::spawn(&config).expect("spawn");
+        let (tx, rx) = mpsc::channel();
+        let events = EventProxy::new(
+            Box::new(move |event| {
+                let _ = tx.send(event);
+            }),
+            SIZE,
+            Role::Local,
+        );
+        events.attach(channel.sender());
+        let term = Arc::new(FairMutex::new(Term::new(
+            term_config(100),
+            &SIZE,
+            events.clone(),
+        )));
+        let pty = Pty::new(master, child, events.clone());
+        let clients = Arc::new(AtomicUsize::new(0));
+        let remote = Arc::new(Mutex::new(RemoteState::default()));
+        if notifications {
+            spawn(
+                channel,
+                Arc::clone(&term),
+                events,
+                pty,
+                Palette::default(),
+                clients,
+                remote,
+            )
+            .expect("pane loop");
+        } else {
+            spawn_without_notifications(
+                channel,
+                Arc::clone(&term),
+                events,
+                pty,
+                Palette::default(),
+                clients,
+                remote,
+            )
+            .expect("pane loop");
+        }
+        (term, rx)
+    }
+
+    /// Collects events until the session ends; `true` if a `Notify` came first.
+    fn notified(events: &mpsc::Receiver<SessionEvent>) -> bool {
+        let mut notified = false;
+        loop {
+            match events.recv_timeout(Duration::from_secs(10)) {
+                Ok(SessionEvent::Notify(_)) => notified = true,
+                Ok(SessionEvent::Ended) => return notified,
+                Ok(_) => {}
+                Err(err) => panic!("the session never ended: {err}"),
+            }
+        }
+    }
+
+    /// Every row of `term`, as text.
+    fn text(term: &Term<EventProxy>) -> String {
+        let grid = term.grid();
+        let mut text = String::new();
+        let mut line = grid.topmost_line();
+        while line <= grid.bottommost_line() {
+            text.extend(
+                (0..grid.columns())
+                    .map(|col| grid[line][Column(col)].c)
+                    .filter(|c| *c != ' '),
+            );
+            line += 1;
+        }
+        text
+    }
+
+    #[test]
+    fn a_session_whose_sink_drops_notifications_should_skip_the_scan() {
+        // A server's sink matches only `Ended` (server.rs), so its loop is started without
+        // the scan: the OSC 9 goes by and the text still parses. A sink that wants the
+        // notifications still gets them.
+        let (term, events) = run(OSC_9, false);
+        assert!(!notified(&events));
+        assert!(text(&term.lock()).contains("OK"));
+
+        let (_term, events) = run(OSC_9, true);
+        assert!(notified(&events));
     }
 }

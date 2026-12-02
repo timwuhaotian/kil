@@ -18,7 +18,9 @@ kil-term.workspace = true
 anyhow.workspace = true
 env_logger.workspace = true
 log.workspace = true
-qrcode = "0.13"
+# print_qr only uses the unconditional render::unicode module; defaults would pull the svg
+# renderer and a second copy of `image` (0.24) for nothing.
+qrcode = { version = "0.13", default-features = false }
 rcgen = "0.13"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }

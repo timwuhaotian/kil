@@ -1,6 +1,8 @@
 //! Paints a pane's grid: merged backgrounds, grid-locked glyph runs and IME text; and, as a
 //! view of its own, the pane's cursor (DESIGN.md §6.2).
 
+use std::ops::Range;
+
 use gpui::{
     Animation, AnimationExt, App, BorderStyle, Bounds, Context, DispatchPhase, Element, ElementId,
     Entity, Focusable, Font, FontStyle, FontWeight, Global, GlobalElementId, Hsla,
@@ -14,7 +16,7 @@ use kil_term::{CellFlags, CursorShape, Frame, GridSize, RenderCell, Rgba};
 use crate::{
     motion::{self, Ease, Motion},
     settings::Settings,
-    terminal_pane::{Geometry, TerminalInput, TerminalPane},
+    terminal_pane::{Geometry, RowTexts, TerminalInput, TerminalPane},
     theme::{Theme, hsla},
 };
 
@@ -32,11 +34,17 @@ impl TerminalElement {
     }
 }
 
+/// A frame's grid, laid out and ready to paint. Kept in the window's element state between
+/// frames, so a dirty frame clears and refills its buffers instead of allocating them
+/// (DESIGN.md §6.4).
+#[derive(Default)]
 pub struct Layout {
     line_height: Pixels,
     backgrounds: Vec<PaintQuad>,
     lines: Vec<(Point<Pixels>, ShapedLine)>,
     overlays: Vec<(Point<Pixels>, ShapedLine)>,
+    /// One row's text, runs and spans; reused per row with the rest of the layout.
+    row: RowPlan,
 }
 
 /// Colors the element needs, copied out of the theme so `cx` is free for the pane update.
@@ -46,8 +54,18 @@ struct Colors {
     selection: Hsla,
 }
 
-/// Style that forces a new glyph run when it changes.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Where the grid sits and how it looks: the font it is shaped in and the theme's colors,
+/// gathered once per prepaint.
+struct Look {
+    geometry: Geometry,
+    font: Font,
+    font_size: Pixels,
+    colors: Colors,
+}
+
+/// The style of one cell that a glyph run carries: its color and its decoration flags. Bold
+/// and italic live here too, but they shape the run's font face (see [`RunStyle::face`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RunStyle {
     fg: Rgba,
     flags: CellFlags,
@@ -74,6 +92,26 @@ impl RunStyle {
         Self::DECORATIONS
             .iter()
             .any(|flag| self.flags.contains(*flag))
+    }
+
+    /// The font face a run is shaped in. A run breaks where it changes, since one shaped line
+    /// carries one glyph size and GPUI lays out a font per face.
+    fn face(self) -> (bool, bool) {
+        (
+            self.flags.contains(CellFlags::BOLD),
+            self.flags.contains(CellFlags::ITALIC),
+        )
+    }
+
+    /// Whether `self` and `other` paint identically beyond the font face: same color,
+    /// underline and strikethrough. Neighbors like that are one `TextRun` of a shaped line
+    /// instead of separate glyph runs (DESIGN.md §6.4).
+    fn same_decoration(self, other: Self) -> bool {
+        self.fg == other.fg
+            && self.flags.contains(CellFlags::UNDERLINE)
+                == other.flags.contains(CellFlags::UNDERLINE)
+            && self.flags.contains(CellFlags::STRIKEOUT)
+                == other.flags.contains(CellFlags::STRIKEOUT)
     }
 
     fn run(self, len: usize, base: &Font, font_size: Pixels) -> TextRun {
@@ -109,6 +147,48 @@ impl RunStyle {
     }
 }
 
+/// A stretch of one glyph run with one color, underline and strikethrough: the smallest unit
+/// that paints differently, so the smallest unit of a `TextRun`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Span {
+    /// Byte length of the span's text.
+    len: usize,
+    /// The span's color and decorations.
+    style: RunStyle,
+}
+
+/// One glyph run: a maximal stretch of a row's cells with one font face and one grid width.
+/// A run is one `shape_line` call; its colors and decorations split it into [`Span`]s, one
+/// `TextRun` each (DESIGN.md §6.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GlyphRun {
+    /// First grid column.
+    col: usize,
+    /// Byte offset of the run's text in the row's text.
+    start: usize,
+    /// Byte length of the run's text.
+    len: usize,
+    /// Double-wide glyphs, laid out at two cells each.
+    wide: bool,
+    /// The run's [`Span`]s, as indices into the row's span list.
+    spans: Range<usize>,
+}
+
+/// One row of text being shaped: the row's characters, its glyph runs and their decoration
+/// spans, its `TextRun`s. Kept in the [`Layout`], so laying out a row allocates nothing once
+/// the buffers have grown to the widest row (DESIGN.md §6.4).
+#[derive(Default)]
+struct RowPlan {
+    /// The row's characters, wide spacers excluded; runs refer to byte ranges in it.
+    text: String,
+    /// Maximal runs of cells sharing one font face and one width.
+    runs: Vec<GlyphRun>,
+    /// Color and decoration spans of every run above; one `TextRun` each.
+    spans: Vec<Span>,
+    /// The `TextRun`s of the run being shaped, reused across runs.
+    text_runs: Vec<TextRun>,
+}
+
 impl IntoElement for TerminalElement {
     type Element = Self;
 
@@ -119,10 +199,13 @@ impl IntoElement for TerminalElement {
 
 impl Element for TerminalElement {
     type RequestLayoutState = ();
-    type PrepaintState = Layout;
+    type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
-        None
+        // One stable id per pane (the enclosing view's id tells panes apart), so `prepaint`
+        // and `paint` can pass the laid-out grid through the window's element state
+        // (DESIGN.md §6.4).
+        Some(ElementId::Name("terminal-grid".into()))
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
@@ -144,7 +227,7 @@ impl Element for TerminalElement {
 
     fn prepaint(
         &mut self,
-        _: Option<&GlobalElementId>,
+        global_id: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         &mut (): &mut Self::RequestLayoutState,
@@ -174,45 +257,59 @@ impl Element for TerminalElement {
             cell_width: pixels_u16(cell_width),
             cell_height: pixels_u16(line_height),
         };
+        let look = Look {
+            geometry,
+            font,
+            font_size,
+            colors,
+        };
         self.pane.update(cx, |pane, _| {
             pane.layout(grid, geometry, &palette);
-            let mut layout = build(&pane.frame, geometry, &font, font_size, &colors, window);
-            if let Some(text) = &pane.marked_text {
-                layout.overlays.extend(marked(
-                    &pane.frame,
-                    geometry,
-                    text,
-                    &font,
-                    font_size,
-                    &colors,
-                    window,
-                ));
-            }
-            layout
-        })
+            // The laid-out grid is kept in this element's state: paint draws it from there,
+            // and the next prepaint clears and refills the same buffers instead of
+            // allocating them (DESIGN.md §6.4).
+            window.with_optional_element_state::<Layout, _>(global_id, |state, window| {
+                let has_id = state.is_some();
+                let mut layout = state.flatten().unwrap_or_default();
+                build(&pane.frame, &mut pane.row_texts, &mut layout, &look, window);
+                if let Some(text) = &pane.marked_text {
+                    layout
+                        .overlays
+                        .extend(marked(&pane.frame, &look, text, window));
+                }
+                ((), has_id.then_some(layout))
+            });
+        });
     }
 
     fn paint(
         &mut self,
-        _: Option<&GlobalElementId>,
+        global_id: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         _: Bounds<Pixels>,
         &mut (): &mut Self::RequestLayoutState,
-        layout: &mut Self::PrepaintState,
+        &mut (): &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        for quad in layout.backgrounds.drain(..) {
-            window.paint_quad(quad);
-        }
-        for (origin, line) in &layout.lines {
-            if let Err(err) = line.paint(*origin, layout.line_height, window, cx) {
-                log::warn!("glyph paint failed: {err}");
+        // Draws the grid laid out in prepaint, then hands it back to the element state so its
+        // buffers survive to the next frame (DESIGN.md §6.4).
+        window.with_optional_element_state::<Layout, _>(global_id, |state, window| {
+            let has_id = state.is_some();
+            let mut layout = state.flatten().unwrap_or_default();
+            for quad in layout.backgrounds.drain(..) {
+                window.paint_quad(quad);
             }
-        }
-        for (origin, line) in &layout.overlays {
-            let _ = line.paint(*origin, layout.line_height, window, cx);
-        }
+            for (origin, line) in &layout.lines {
+                if let Err(err) = line.paint(*origin, layout.line_height, window, cx) {
+                    log::warn!("glyph paint failed: {err}");
+                }
+            }
+            for (origin, line) in &layout.overlays {
+                let _ = line.paint(*origin, layout.line_height, window, cx);
+            }
+            ((), has_id.then_some(layout))
+        });
         // A lost release (dragged out of the window, the window blurred) leaves forwarding
         // stuck: clear it when the window or the pane lost focus, sending the release the
         // program still waits for.
@@ -307,25 +404,31 @@ fn cell_width(font: &Font, size: Pixels, window: &Window, cx: &mut App) -> Pixel
 
 fn build(
     frame: &Frame,
-    geometry: Geometry,
-    font: &Font,
-    font_size: Pixels,
-    colors: &Colors,
+    row_texts: &mut RowTexts,
+    layout: &mut Layout,
+    look: &Look,
     window: &Window,
-) -> Layout {
-    let Geometry { origin, cell } = geometry;
-    let mut backgrounds = Vec::new();
-    let mut lines = Vec::new();
-    let mut text = String::new();
-    for row in 0..frame.rows {
-        let cells_in_row = frame.row(row);
-        let y = origin.y + cell.height * cells(row);
+) {
+    let Geometry { origin, cell } = look.geometry;
+    layout.line_height = cell.height;
+    layout.backgrounds.clear();
+    layout.lines.clear();
+    layout.overlays.clear();
+    let Layout {
+        backgrounds,
+        lines,
+        row,
+        ..
+    } = layout;
+    for index in 0..frame.rows {
+        let cells_in_row = frame.row(index);
+        let y = origin.y + cell.height * cells(index);
 
         let background = |cell: &RenderCell| {
             if cell.flags.contains(CellFlags::SELECTED) {
-                Some(colors.selection)
+                Some(look.colors.selection)
             } else {
-                (cell.bg != colors.default_bg).then(|| hsla(cell.bg))
+                (cell.bg != look.colors.default_bg).then(|| hsla(cell.bg))
             }
         };
         let mut col = 0;
@@ -344,49 +447,99 @@ fn build(
             }
         }
 
-        let mut col = 0;
-        while col < cells_in_row.len() {
-            let first = cells_in_row[col];
-            if first.flags.contains(CellFlags::WIDE_SPACER) {
-                col += 1;
-                continue;
+        plan_row(cells_in_row, row);
+        for (run_ix, run) in row.runs.iter().enumerate() {
+            let text = &row.text[run.start..run.start + run.len];
+            // An unchanged run re-shapes from the same `SharedString`: a refcount bump here,
+            // and a layout-cache hit inside GPUI, where before each run rebuilt its text as
+            // a fresh `String` and `SharedString` every frame (DESIGN.md §5.3, §6.4).
+            let shared = row_texts.share(index, run_ix, text);
+            row.text_runs.clear();
+            for span in &row.spans[run.spans.clone()] {
+                row.text_runs
+                    .push(span.style.run(span.len, &look.font, look.font_size));
             }
-            // A run never mixes wide and narrow glyphs, so every glyph can be forced onto the
-            // grid: fallback fonts (CJK, symbols) would otherwise drift the columns after them.
-            let wide = first.flags.contains(CellFlags::WIDE);
-            let style = RunStyle::of(&first);
-            let start = col;
-            text.clear();
-            while let Some(next) = cells_in_row.get(col) {
-                if next.flags.contains(CellFlags::WIDE_SPACER) {
-                    col += 1;
-                    continue;
-                }
-                if next.flags.contains(CellFlags::WIDE) != wide || RunStyle::of(next) != style {
-                    break;
-                }
-                text.push(next.ch);
-                col += 1;
-            }
-            if text.chars().all(|ch| ch == ' ') && !style.decorated() {
-                continue;
-            }
-            let advance = if wide { cell.width * 2. } else { cell.width };
-            let run = style.run(text.len(), font, font_size);
+            // One shape_line call per run; its spans paint their own colors and decorations
+            // inside that one shaped line (DESIGN.md §6.4).
+            let advance = if run.wide {
+                cell.width * 2.
+            } else {
+                cell.width
+            };
             let line = window.text_system().shape_line(
-                SharedString::from(text.clone()),
-                font_size,
-                &[run],
+                shared,
+                look.font_size,
+                &row.text_runs,
                 Some(advance),
             );
-            lines.push((point(origin.x + cell.width * cells(start), y), line));
+            lines.push((point(origin.x + cell.width * cells(run.col), y), line));
         }
     }
-    Layout {
-        line_height: cell.height,
-        backgrounds,
-        lines,
-        overlays: Vec::new(),
+}
+
+/// Splits one row into glyph runs (DESIGN.md §6.2): a run breaks on a wide/narrow boundary or
+/// on a change of font face, never on color or decoration. Those become [`Span`]s inside the
+/// run — one `TextRun` each — so a whole row of colored cells is one `shape_line` call, not
+/// one per cell (DESIGN.md §6.4).
+fn plan_row(cells_in_row: &[RenderCell], row: &mut RowPlan) {
+    row.text.clear();
+    row.runs.clear();
+    row.spans.clear();
+    let mut col = 0;
+    while let Some(first) = cells_in_row.get(col) {
+        if first.flags.contains(CellFlags::WIDE_SPACER) {
+            col += 1;
+            continue;
+        }
+        // A run never mixes wide and narrow glyphs, so every glyph can be forced onto the
+        // grid: fallback fonts (CJK, symbols) would otherwise drift the columns after them.
+        let wide = first.flags.contains(CellFlags::WIDE);
+        let face = RunStyle::of(first).face();
+        let start_col = col;
+        let start = row.text.len();
+        let span_start = row.spans.len();
+        while let Some(next) = cells_in_row.get(col) {
+            if next.flags.contains(CellFlags::WIDE_SPACER) {
+                col += 1;
+                continue;
+            }
+            if next.flags.contains(CellFlags::WIDE) != wide {
+                break;
+            }
+            let style = RunStyle::of(next);
+            if style.face() != face {
+                break;
+            }
+            let len = next.ch.len_utf8();
+            let continued = span_start < row.spans.len()
+                && row
+                    .spans
+                    .last()
+                    .is_some_and(|span| span.style.same_decoration(style));
+            if continued {
+                if let Some(span) = row.spans.last_mut() {
+                    span.len += len;
+                }
+            } else {
+                row.spans.push(Span { len, style });
+            }
+            row.text.push(next.ch);
+            col += 1;
+        }
+        // Blank cells paint nothing; keep them only for their underline or strikethrough.
+        let blank = row.text[start..].chars().all(|ch| ch == ' ');
+        if blank && row.spans[span_start..].iter().all(|span| !span.style.decorated()) {
+            row.text.truncate(start);
+            row.spans.truncate(span_start);
+            continue;
+        }
+        row.runs.push(GlyphRun {
+            col: start_col,
+            start,
+            len: row.text.len() - start,
+            wide,
+            spans: span_start..row.spans.len(),
+        });
     }
 }
 
@@ -595,31 +748,28 @@ fn hairline(font_size: Pixels) -> Pixels {
 /// left so it stays inside the grid instead of overflowing the pane's right edge.
 fn marked(
     frame: &Frame,
-    geometry: Geometry,
+    look: &Look,
     text: &str,
-    font: &Font,
-    font_size: Pixels,
-    colors: &Colors,
     window: &Window,
 ) -> Option<(Point<Pixels>, ShapedLine)> {
     let cursor = frame.cursor?;
-    let Geometry { origin, cell } = geometry;
-    let color = hsla(colors.foreground);
+    let Geometry { origin, cell } = look.geometry;
+    let color = hsla(look.colors.foreground);
     let run = TextRun {
         len: text.len(),
-        font: font.clone(),
+        font: look.font.clone(),
         color,
-        background_color: Some(colors.selection),
+        background_color: Some(look.colors.selection),
         underline: Some(UnderlineStyle {
             color: Some(color),
-            thickness: hairline(font_size),
+            thickness: hairline(look.font_size),
             wavy: false,
         }),
         strikethrough: None,
     };
     let line = window.text_system().shape_line(
         SharedString::from(text.to_owned()),
-        font_size,
+        look.font_size,
         &[run],
         None,
     );
@@ -690,6 +840,111 @@ mod tests {
             origin: point(px(0.), px(0.)),
             cell: size(px(8.), px(16.)),
         }
+    }
+
+    fn cell(ch: char, fg: Rgba, flags: CellFlags) -> RenderCell {
+        RenderCell {
+            ch,
+            fg,
+            bg: Rgba::default(),
+            flags,
+        }
+    }
+
+    fn plan(cells: &[RenderCell]) -> RowPlan {
+        let mut row = RowPlan::default();
+        plan_row(cells, &mut row);
+        row
+    }
+
+    #[test]
+    fn a_colored_underlined_row_should_shape_as_one_run_with_decoration_spans() {
+        let red = Rgba::hex(0xff_00_00);
+        let green = Rgba::hex(0x00_ff_00);
+        let cells = [
+            cell('a', red, CellFlags::UNDERLINE),
+            cell('b', red, CellFlags::UNDERLINE),
+            cell('c', green, CellFlags::UNDERLINE),
+            cell('d', green, CellFlags::default()),
+        ];
+        let row = plan(&cells);
+        // The whole colored row is one shaped line: colors and decorations are spans inside
+        // it, not separate runs.
+        assert_eq!(row.runs.len(), 1);
+        assert!(row.runs.len() < cells.len());
+        assert_eq!(row.text, "abcd");
+        let run = &row.runs[0];
+        assert_eq!((run.col, run.start, run.len, run.wide), (0, 0, 4, false));
+        // The spans of the merge keep every color/underline boundary exactly.
+        let spans = &row.spans[run.spans.clone()];
+        assert_eq!(spans.len(), 3, "one TextRun per color/decoration change");
+        assert_eq!((spans[0].len, spans[0].style.fg), (2, red));
+        assert_eq!((spans[1].len, spans[1].style.fg), (1, green));
+        assert_eq!((spans[2].len, spans[2].style.fg), (1, green));
+        // Building the TextRuns from the spans preserves the decoration spans through the
+        // merge.
+        let font = gpui::font("Menlo");
+        let runs: Vec<TextRun> = spans
+            .iter()
+            .map(|span| span.style.run(span.len, &font, px(13.)))
+            .collect();
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[0].len, 2);
+        assert_eq!(runs[0].color, hsla(red));
+        assert!(runs[0].underline.is_some());
+        assert!(runs[0].strikethrough.is_none());
+        assert_eq!(runs[1].color, hsla(green));
+        assert!(runs[1].underline.is_some());
+        assert!(runs[2].underline.is_none());
+        assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), 4);
+    }
+
+    #[test]
+    fn a_bold_stretch_should_start_a_new_run() {
+        let fg = Rgba::hex(0xff_ff_ff);
+        let cells = [
+            cell('a', fg, CellFlags::default()),
+            cell('b', fg, CellFlags::BOLD),
+            cell('c', fg, CellFlags::BOLD),
+        ];
+        let row = plan(&cells);
+        assert_eq!(row.runs.len(), 2, "the face change starts a run");
+        assert_eq!(row.runs[0].col, 0);
+        assert_eq!((row.runs[1].col, row.runs[1].start, row.runs[1].len), (1, 1, 2));
+        assert_eq!(
+            row.spans.len(),
+            2,
+            "spans never merge across a glyph-run break"
+        );
+    }
+
+    #[test]
+    fn wide_characters_should_keep_their_own_runs() {
+        let fg = Rgba::hex(0xff_ff_ff);
+        let cells = [
+            cell('a', fg, CellFlags::default()),
+            cell('広', fg, CellFlags::WIDE),
+            cell(' ', fg, CellFlags::WIDE_SPACER),
+            cell('b', fg, CellFlags::default()),
+        ];
+        let row = plan(&cells);
+        assert_eq!(row.text, "a広b", "wide spacers carry no glyph");
+        assert_eq!(row.runs.len(), 3);
+        assert_eq!((row.runs[0].col, row.runs[0].wide), (0, false));
+        assert_eq!((row.runs[1].col, row.runs[1].wide), (1, true));
+        assert_eq!((row.runs[1].start, row.runs[1].len), (1, 3), "广 is three bytes");
+        assert_eq!((row.runs[2].col, row.runs[2].start, row.runs[2].len), (3, 4, 1));
+    }
+
+    #[test]
+    fn blank_cells_should_be_skipped_unless_decorated() {
+        let fg = Rgba::hex(0xff_ff_ff);
+        let plain = plan(&[cell(' ', fg, CellFlags::default()), cell(' ', fg, CellFlags::default())]);
+        assert!(plain.runs.is_empty(), "blank cells paint nothing");
+        assert_eq!(plain.text, "");
+        let underlined = plan(&[cell(' ', fg, CellFlags::UNDERLINE)]);
+        assert_eq!(underlined.runs.len(), 1, "kept for its underline");
+        assert_eq!(underlined.text, " ");
     }
 
     #[test]

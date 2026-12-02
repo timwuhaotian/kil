@@ -6,6 +6,18 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
 
 ## Unreleased
 
+- **Faster rendering and streaming (performance pass, part 1).** Glyph runs now break only on
+  font face and character width instead of every colour or underline change, so coloured,
+  underlined and syntax-highlighted rows shape as one run instead of one per cell; the
+  terminal element keeps its buffers between frames, and unchanged rows share their text
+  with the shaped-line cache. A 64 KiB notification scan is now a memchr pass (~38× faster
+  on plain output), the pane loop caps a single read pass at 256 KiB so a keystroke never
+  waits behind a megabyte of output, and a stalled client's queues shrink back after
+  flushing instead of keeping megabytes. Scrollback state is now copied in bands with the
+  terminal lock released between them, so attaching no longer freezes a busy shell, and the
+  bundle no longer drags in the AV1 encoder, the unused image decoder stack, or gpui's
+  Linux backends.
+
 ## 0.0.44 — 2026-11-30
 
 - **New app icon.** The `>_` of a prompt drawn in grains on a night plate, in the style of Tap's

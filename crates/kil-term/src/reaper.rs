@@ -5,7 +5,7 @@
 
 use std::{
     collections::HashMap,
-    io, mem,
+    io,
     sync::{
         Arc, OnceLock,
         mpsc::{self, Receiver, Sender, TryRecvError},
@@ -82,7 +82,9 @@ pub fn expedite_reaping() {
 }
 
 struct Ward {
-    child: OwnedChild,
+    /// The child, taken out for the length of one sweep's reap attempt and put back once it
+    /// is seen still running.
+    child: Option<OwnedChild>,
     deadline: Instant,
     killed: bool,
 }
@@ -99,11 +101,9 @@ fn run(rx: &Receiver<Command>, poller: Option<&Poller>) {
             return;
         }
         let now = Instant::now();
-        for (key, ward) in mem::take(&mut wards) {
-            if let Some(ward) = reap_or_escalate(ward, poller, now) {
-                wards.insert(key, ward);
-            }
-        }
+        // Swept in place: handing the map back and forth rebuilt it, with fresh allocations,
+        // on every 250ms wake for as long as any ward lingered.
+        wards.retain(|_, ward| sweep(ward, poller, now));
         let timeout = wards
             .values()
             .map(|ward| ward.deadline.saturating_duration_since(now).min(SWEEP))
@@ -139,7 +139,7 @@ fn receive(
                 wards.insert(
                     key(&child),
                     Ward {
-                        child,
+                        child: Some(child),
                         deadline,
                         killed: false,
                     },
@@ -157,26 +157,26 @@ fn receive(
     }
 }
 
-fn reap_or_escalate(ward: Ward, poller: Option<&Poller>, now: Instant) -> Option<Ward> {
-    let Ward {
-        child,
-        mut deadline,
-        mut killed,
-    } = ward;
+/// One sweep of one ward: reaps it if it exited, escalates past its deadline, and reports
+/// whether it is to stay in the map. The kqueue watch is re-armed every sweep, exactly as
+/// before: polling keeps a fired one-shot's source, so it must be deleted while the PID is
+/// still ours or it would refuse the watch of a recycled PID.
+fn sweep(ward: &mut Ward, poller: Option<&Poller>, now: Instant) -> bool {
+    let Some(child) = ward.child.take() else {
+        return false;
+    };
     if let Some(poller) = poller {
-        // Unwatch before reaping, while the PID is still ours: a fired one-shot stays
-        // registered in polling and would refuse the watch of a recycled PID.
         sys::unwatch_exit(poller, child.as_std());
     }
     let child = match child.try_reap() {
         Reap::Exited(status) => {
             log::debug!("reaper: child exited with {status}");
-            return None;
+            return false;
         }
         Reap::Running(child) => child,
     };
-    if now >= deadline {
-        if killed {
+    if now >= ward.deadline {
+        if ward.killed {
             log::error!(
                 "reaper: pid {} survived SIGKILL; still waiting",
                 child.pid().get()
@@ -184,16 +184,13 @@ fn reap_or_escalate(ward: Ward, poller: Option<&Poller>, now: Instant) -> Option
         } else if let Err(err) = child.signal(libc::SIGKILL) {
             log::error!("reaper: SIGKILL pid {} failed: {err}", child.pid().get());
         }
-        deadline = now + KILL_WAIT;
-        killed = true;
+        ward.deadline = now + KILL_WAIT;
+        ward.killed = true;
     }
     if let Some(poller) = poller {
         // Failure means the child already began exiting; the sweep reaps it.
         let _ = sys::watch_exit(poller, child.as_std(), key(&child));
     }
-    Some(Ward {
-        child,
-        deadline,
-        killed,
-    })
+    ward.child = Some(child);
+    true
 }

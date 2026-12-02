@@ -99,6 +99,52 @@ pub struct Geometry {
     pub cell: Size<Pixels>,
 }
 
+/// Each row's shape-run text as last laid out, so an unchanged run hands `shape_line` the same
+/// `SharedString` — a refcount bump — instead of rebuilding its text every frame (DESIGN.md
+/// §5.3).
+#[derive(Default)]
+pub(crate) struct RowTexts {
+    rows: Vec<Vec<RowText>>,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+struct RowText {
+    text: String,
+    shared: SharedString,
+}
+
+impl RowTexts {
+    /// The shared copy of `text`, for run `run` of `row`. GPUI keys its line-layout cache on
+    /// the text, so an unchanged run re-shapes from the returned `Arc` without copying it;
+    /// only a run whose text changed is rebuilt here.
+    #[must_use]
+    pub(crate) fn share(&mut self, row: usize, run: usize, text: &str) -> SharedString {
+        if self.rows.len() <= row {
+            self.rows.resize_with(row + 1, Vec::new);
+        }
+        let runs = &mut self.rows[row];
+        if runs.len() <= run {
+            runs.resize_with(run + 1, || RowText {
+                text: String::new(),
+                shared: SharedString::default(),
+            });
+        }
+        let cached = &mut runs[run];
+        if cached.text == text {
+            return cached.shared.clone();
+        }
+        cached.text.clear();
+        cached.text.push_str(text);
+        cached.shared = SharedString::new(text);
+        #[cfg(test)]
+        {
+            self.rebuilds += 1;
+        }
+        cached.shared.clone()
+    }
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent view flags (cursor, drag, layout freeze, frame staleness), not states"
@@ -110,6 +156,9 @@ pub struct TerminalPane {
     exit_status: Option<ExitStatus>,
     title: Option<SharedString>,
     pub(crate) frame: Frame,
+    /// Each row's shape-run text as last laid out, so unchanged rows re-shape from a shared
+    /// copy instead of rebuilding their text (DESIGN.md §5.3).
+    pub(crate) row_texts: RowTexts,
     /// `frame` is behind the session even though the session reads clean (see
     /// [`Self::refresh_info`]).
     stale: bool,
@@ -226,6 +275,7 @@ impl TerminalPane {
             exit_status: None,
             title: None,
             frame: Frame::default(),
+            row_texts: RowTexts::default(),
             stale: true,
             grid: None,
             geometry: None,
@@ -1192,6 +1242,33 @@ impl InputHandler for TerminalInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unchanged_row_should_share_its_text() {
+        let mut texts = RowTexts::default();
+        let first = texts.share(0, 0, "make");
+        assert_eq!(texts.rebuilds, 1);
+        let again = texts.share(0, 0, "make");
+        // Same buffer, so the second hand-out is an `Arc` bump, not a copy.
+        assert_eq!(again.as_str().as_ptr(), first.as_str().as_ptr());
+        assert_eq!(again.as_ref(), "make");
+        assert_eq!(
+            texts.rebuilds, 1,
+            "an unchanged run is shared, not rebuilt"
+        );
+    }
+
+    #[test]
+    fn a_changed_row_should_be_rebuilt() {
+        let mut texts = RowTexts::default();
+        let before = texts.share(0, 0, "make");
+        let changed = texts.share(0, 0, "make all");
+        assert_ne!(before, changed);
+        assert_eq!(changed.as_ref(), "make all");
+        assert_eq!(texts.rebuilds, 2);
+        assert_eq!(texts.share(0, 0, "make all"), changed);
+        assert_eq!(texts.rebuilds, 2, "the rebuilt text is shared from then on");
+    }
 
     #[test]
     fn signame_should_name_signals_and_number_the_rest() {
