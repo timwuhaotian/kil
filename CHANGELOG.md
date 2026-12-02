@@ -6,6 +6,13 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
 
 ## Unreleased
 
+## 0.1.2 — 2026-12-02
+
+- **No more crash at launch.** Kil 0.1.1 could abort a few seconds after opening, and panes
+  could stay blank until clicked: a sidebar row cached inside the sidebar could replay drawing
+  recorded two frames back. A cached view now replays only what it drew in the frame just
+  before, and draws itself again otherwise.
+
 ## 0.1.1 — 2026-12-02
 
 - **A split animation that re-shapes nothing.** A pane that is settling into place is now laid
