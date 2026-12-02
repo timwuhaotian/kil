@@ -251,7 +251,7 @@ theme = "batman"                       # batman, iced-coffee, creamery-station, 
 font_family = "Menlo"
 font_size = 13.0
 default_directory = "~/code"     # where new tabs open; leave out to follow the focused pane
-scrollback_lines = 10000
+scrollback_lines = 10000       # up to 100 000 lines
 option_as_meta = true
 cursor_blink = true
 sidebar_opacity = 0.6            # 0–1; leave out for the theme's own
@@ -275,7 +275,9 @@ crates/
 │              src/sys/darwin.rs plus a few kqueue registrations, each with a SAFETY comment.
 └─ kil/        the GPUI app: window, sidebar, split tree, rendering, input and IME, keymap,
                settings, notifications, saving and restoring the session.
-vendor/gpui/   GPUI 0.2.2 with one change of ours: an idle window stops asking for frames.
+vendor/gpui/   GPUI 0.2.2 with a handful of changes, listed in vendor/gpui/KIL.md: an idle
+               window stops asking for frames, cached views that survive a parent's redraw,
+               and a window that says whether it is showing.
 ```
 
 - Each pane's program runs in the **session server**, which owns its PTY and child. The app

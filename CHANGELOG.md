@@ -6,6 +6,8 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
 
 ## Unreleased
 
+## 0.1.0 — 2026-12-02
+
 - **Faster rendering and streaming (performance pass, part 1).** Glyph runs now break only on
   font face and character width instead of every colour or underline change, so coloured,
   underlined and syntax-highlighted rows shape as one run instead of one per cell; the
