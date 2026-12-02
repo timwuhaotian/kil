@@ -3,7 +3,9 @@
 use std::{
     collections::HashSet,
     ffi::OsString,
+    fs, io,
     num::NonZeroI32,
+    os::unix::fs::{FileTypeExt, MetadataExt},
     path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -31,6 +33,54 @@ impl Pid {
 /// Device number of a PTY; processes it controls report it as their `e_tdev`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TtyId(pub(crate) u32);
+
+/// macOS reports `NODEV` for a process without a controlling terminal.
+const NO_TTY: u32 = u32::MAX;
+/// Enough to cross nested agents and shells without trusting an unbounded parent chain.
+const MAX_ANCESTORS: usize = 64;
+
+/// The nearest process in this process's parent chain that has a controlling terminal.
+pub(crate) fn ancestor_tty() -> Option<TtyId> {
+    let raw = i32::try_from(std::process::id()).ok()?;
+    ancestor_tty_from(Pid::new(raw)?, |pid| {
+        let info = sys::bsd_info(pid.get())?;
+        Some((Pid::new(info.ppid), info.tdev))
+    })
+}
+
+fn ancestor_tty_from(
+    start: Pid,
+    mut info: impl FnMut(Pid) -> Option<(Option<Pid>, u32)>,
+) -> Option<TtyId> {
+    let mut seen = HashSet::new();
+    let mut current = Some(start);
+    for _ in 0..MAX_ANCESTORS {
+        let pid = current?;
+        if !seen.insert(pid) {
+            return None;
+        }
+        let (parent, tdev) = info(pid)?;
+        if tdev != NO_TTY {
+            return Some(TtyId(tdev));
+        }
+        current = parent;
+    }
+    None
+}
+
+/// The `/dev` entry for a controlling terminal's device number.
+pub(crate) fn tty_path(tty: TtyId) -> io::Result<PathBuf> {
+    for entry in fs::read_dir("/dev")? {
+        let entry = entry?;
+        if entry.file_type()?.is_char_device() && entry.metadata()?.rdev() == u64::from(tty.0) {
+            return Ok(entry.path());
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("no /dev entry for terminal device {}", tty.0),
+    ))
+}
 
 /// When a process was forked. With the PID it names one process for its whole life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -209,6 +259,40 @@ mod tests {
     #[test]
     fn pid_new_should_reject_zero_and_negative() {
         assert_eq!((Pid::new(0), Pid::new(-1)), (None, None));
+    }
+
+    #[test]
+    fn ancestor_tty_should_choose_the_nearest_controlling_terminal() {
+        let start = Pid::new(10).unwrap();
+        let parent = Pid::new(11).unwrap();
+        let found = ancestor_tty_from(start, |pid| {
+            if pid == start {
+                Some((Some(parent), NO_TTY))
+            } else {
+                assert_eq!(pid, parent);
+                Some((None, 42))
+            }
+        });
+        assert_eq!(found, Some(TtyId(42)));
+    }
+
+    #[test]
+    fn ancestor_tty_should_stop_at_a_parent_loop() {
+        let start = Pid::new(10).unwrap();
+        let found = ancestor_tty_from(start, |pid| Some((Some(pid), NO_TTY)));
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn ancestor_tty_should_bound_the_walk() {
+        let start = Pid::new(10).unwrap();
+        let mut calls = 0;
+        let found = ancestor_tty_from(start, |pid| {
+            calls += 1;
+            Some((Pid::new(pid.get().checked_add(1)?), NO_TTY))
+        });
+        assert_eq!(found, None);
+        assert_eq!(calls, MAX_ANCESTORS);
     }
 
     #[test]

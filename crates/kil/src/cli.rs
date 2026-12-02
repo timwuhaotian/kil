@@ -24,6 +24,11 @@ pub enum Command {
         /// The directory holding its socket, lock and log.
         dir: PathBuf,
     },
+    /// Receive an agent's lifecycle hook on stdin (internal).
+    AgentHook {
+        /// The agent name: killi, claude or omp.
+        agent: String,
+    },
     /// Expose the session server to Agent on Edge.
     Remote {
         /// Override the QR address.
@@ -70,6 +75,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             }
         }
         "--server" => parse_server(&args[1..]),
+        "--agent-hook" => parse_agent_hook(&args[1..]),
         "--remote" => parse_remote(&args[1..]),
         _ => Err(unknown(flag)),
     }
@@ -97,6 +103,17 @@ fn parse_server(rest: &[OsString]) -> Result<Command, String> {
             dir: PathBuf::from(dir.as_os_str()),
         }),
         _ => Err("kil --server takes exactly one directory".to_owned()),
+    }
+}
+
+fn parse_agent_hook(rest: &[OsString]) -> Result<Command, String> {
+    match rest {
+        [agent] if matches!(agent.to_str(), Some("killi" | "claude" | "omp")) => {
+            Ok(Command::AgentHook {
+                agent: agent.to_string_lossy().into_owned(),
+            })
+        }
+        _ => Err("kil --agent-hook takes killi, claude or omp".to_owned()),
     }
 }
 
@@ -230,6 +247,18 @@ mod tests {
             parse(&args(&["--server", "--help"])),
             Ok(Command::Help)
         ));
+    }
+
+    #[test]
+    fn parse_should_accept_only_a_known_agent_hook() {
+        for agent in ["killi", "claude", "omp"] {
+            assert!(matches!(
+                parse(&args(&["--agent-hook", agent])),
+                Ok(Command::AgentHook { agent: found }) if found == agent
+            ));
+        }
+        assert!(parse(&args(&["--agent-hook", "unknown"])).is_err());
+        assert!(parse(&args(&["--agent-hook"])).is_err());
     }
 
     #[test]

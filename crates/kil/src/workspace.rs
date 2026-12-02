@@ -23,6 +23,7 @@ use gpui::{
 use kil_term::{Client, Session, TabDesc};
 
 use crate::{
+    agents::{self, Agent},
     config, keymap,
     motion::{self, Ease, Motion, Tween},
     notify,
@@ -714,6 +715,52 @@ impl Chrome {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentHookState {
+    Offer,
+    Installing,
+    Declined,
+    Installed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum NotificationClass {
+    Done,
+    Error,
+    Blocked,
+}
+
+fn notification_class(notification: &kil_term::Notification) -> Option<NotificationClass> {
+    let text = format!("{} {}", notification.title, notification.body).to_lowercase();
+    if [
+        "blocked",
+        "waiting",
+        "permission",
+        "approval",
+        "question",
+        "needs input",
+        "input needed",
+        "plan review",
+    ]
+    .iter()
+    .any(|word| text.contains(word))
+    {
+        Some(NotificationClass::Blocked)
+    } else if ["error", "failed", "failure"]
+        .iter()
+        .any(|word| text.contains(word))
+    {
+        Some(NotificationClass::Error)
+    } else if ["done", "completed", "finished"]
+        .iter()
+        .any(|word| text.contains(word))
+    {
+        Some(NotificationClass::Done)
+    } else {
+        None
+    }
+}
+
 pub struct Workspace {
     focus_handle: FocusHandle,
     tabs: Vec<Tab>,
@@ -734,6 +781,11 @@ pub struct Workspace {
     rename: Option<Rename>,
     dragging: Option<RowDrag>,
     notices: Vec<SharedString>,
+    agent_hooks: HashMap<Agent, AgentHookState>,
+    pane_agents: HashMap<EntityId, Agent>,
+    recent_notifications: HashMap<(EntityId, NotificationClass), Instant>,
+    #[cfg(test)]
+    notification_posts: usize,
     config: config::Stamp,
     pane_subscriptions: HashMap<EntityId, Subscription>,
     close_confirmed: bool,
@@ -836,6 +888,14 @@ impl Workspace {
             rename: None,
             dragging: None,
             notices,
+            agent_hooks: agents::declined()
+                .into_iter()
+                .map(|agent| (agent, AgentHookState::Declined))
+                .collect(),
+            pane_agents: HashMap::new(),
+            recent_notifications: HashMap::new(),
+            #[cfg(test)]
+            notification_posts: 0,
             config: config::stamp(),
             pane_subscriptions: HashMap::new(),
             close_confirmed: false,
@@ -2028,6 +2088,116 @@ impl Workspace {
 
     // ── panes ─────────────────────────────────────────────────────────────────────────
 
+    fn offer_agent_hooks(&mut self, pane: &Entity<TerminalPane>, cx: &App) {
+        let agent = pane
+            .read(cx)
+            .info()
+            .job
+            .as_deref()
+            .and_then(|job| Agent::from_job(job));
+        let id = pane.entity_id();
+        let Some(agent) = agent else {
+            self.pane_agents.remove(&id);
+            return;
+        };
+        if self.pane_agents.get(&id) == Some(&agent) {
+            return;
+        }
+        self.pane_agents.insert(id, agent);
+        if matches!(
+            self.agent_hooks.get(&agent),
+            Some(AgentHookState::Declined | AgentHookState::Installing)
+        ) {
+            return;
+        }
+        self.agent_hooks.insert(
+            agent,
+            if agent.hooks_installed() {
+                AgentHookState::Installed
+            } else {
+                AgentHookState::Offer
+            },
+        );
+    }
+
+    fn install_agent_hooks(&mut self, agent: Agent, cx: &mut Context<Self>) {
+        if self.agent_hooks.get(&agent) == Some(&AgentHookState::Installing) {
+            return;
+        }
+        self.agent_hooks.insert(agent, AgentHookState::Installing);
+        cx.notify();
+        let installing = cx.background_spawn(async move { agent.install() });
+        cx.spawn(async move |this, cx| {
+            let result = installing.await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_agent_hook_install(agent, result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn finish_agent_hook_install(&mut self, agent: Agent, result: Result<(), String>) {
+        let declined = self.agent_hooks.get(&agent) == Some(&AgentHookState::Declined);
+        match result {
+            Ok(()) => {
+                if !declined {
+                    self.agent_hooks.insert(agent, AgentHookState::Installed);
+                }
+                if agent != Agent::Claude {
+                    self.notices.push(
+                        format!(
+                            "{} hooks installed; they start with the next {} launch.",
+                            agent.label(),
+                            agent.label()
+                        )
+                        .into(),
+                    );
+                }
+            }
+            Err(err) => {
+                if !declined {
+                    self.agent_hooks.insert(agent, AgentHookState::Offer);
+                }
+                self.notices
+                    .push(format!("Couldn't install {} hooks: {err}", agent.label()).into());
+            }
+        }
+    }
+
+    fn decline_agent_hooks(&mut self, agent: Agent, cx: &mut Context<Self>) {
+        self.agent_hooks.insert(agent, AgentHookState::Declined);
+        cx.notify();
+        #[cfg(not(test))]
+        cx.background_spawn(async move {
+            if let Err(err) = agents::decline(agent) {
+                log::warn!("couldn't save agent hook preference: {err}");
+            }
+        })
+        .detach();
+    }
+
+    fn should_deliver_notification(
+        &mut self,
+        pane: &Entity<TerminalPane>,
+        notification: &kil_term::Notification,
+    ) -> bool {
+        let Some(class) = notification_class(notification) else {
+            return true;
+        };
+        let key = (pane.entity_id(), class);
+        let now = Instant::now();
+        if self
+            .recent_notifications
+            .get(&key)
+            .is_some_and(|last| now.duration_since(*last) < Duration::from_secs(2))
+        {
+            return false;
+        }
+        self.recent_notifications.insert(key, now);
+        true
+    }
+
     fn on_pane_event(
         &mut self,
         pane: &Entity<TerminalPane>,
@@ -2036,7 +2206,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match event {
-            PaneEvent::InfoChanged => cx.notify(),
+            PaneEvent::InfoChanged => {
+                self.offer_agent_hooks(pane, cx);
+                cx.notify();
+            }
             PaneEvent::JobFinished => {
                 let watching = window.is_window_active();
                 let active = self.active;
@@ -2052,6 +2225,9 @@ impl Workspace {
                 }
             }
             PaneEvent::Notified(notification) => {
+                if !self.should_deliver_notification(pane, notification) {
+                    return;
+                }
                 let watching = window.is_window_active();
                 let active = self.active;
                 if let Some((index, tab)) = self
@@ -2071,6 +2247,10 @@ impl Workspace {
                         &info.cwd,
                     );
                     notify::post(pane.read(cx).id(), &title, &subtitle, &body);
+                    #[cfg(test)]
+                    {
+                        self.notification_posts += 1;
+                    }
                     cx.notify();
                 }
             }
@@ -2111,6 +2291,9 @@ impl Workspace {
         let Some(index) = self.tabs.iter().position(|tab| tab.tree.contains(pane)) else {
             return;
         };
+        self.pane_agents.remove(&pane.entity_id());
+        self.recent_notifications
+            .retain(|(id, _), _| *id != pane.entity_id());
         pane.update(cx, |pane, _| pane.shutdown());
         match self.tabs[index].tree.close(pane, Instant::now()) {
             Close::LastLeaf => self.remove_tab(index, window, cx),
@@ -3502,15 +3685,22 @@ fn render_node(
     tab: &Tab,
     now: Instant,
     chrome: Chrome,
+    agent_hooks: &HashMap<Agent, AgentHookState>,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     match node {
-        Node::Leaf(pane) => render_leaf(pane, tab, chrome, cx),
-        Node::Split(split) => render_split(split, tab, now, chrome, cx),
+        Node::Leaf(pane) => render_leaf(pane, tab, chrome, agent_hooks, cx),
+        Node::Split(split) => render_split(split, tab, now, chrome, agent_hooks, cx),
     }
 }
 
-fn render_leaf(pane: &Entity<TerminalPane>, tab: &Tab, chrome: Chrome, cx: &App) -> AnyElement {
+fn render_leaf(
+    pane: &Entity<TerminalPane>,
+    tab: &Tab,
+    chrome: Chrome,
+    agent_hooks: &HashMap<Agent, AgentHookState>,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
     let focused = *pane == tab.focused;
     let several = matches!(tab.tree.root(), Node::Split(_));
     let dim = several.then(|| {
@@ -3529,6 +3719,18 @@ fn render_leaf(pane: &Entity<TerminalPane>, tab: &Tab, chrome: Chrome, cx: &App)
             move |overlay, t| overlay.opacity(if focused { 1. - t } else { t }),
         )
         .into_any_element()
+    });
+    let cursor = pane.read(cx).cursor().clone();
+    let agent = pane
+        .read(cx)
+        .info()
+        .job
+        .as_deref()
+        .and_then(|job| Agent::from_job(job));
+    let offer = agent.and_then(|agent| {
+        let state = *agent_hooks.get(&agent)?;
+        matches!(state, AgentHookState::Offer | AgentHookState::Installing)
+            .then(|| agent_hook_banner(pane, agent, state, chrome, cx))
     });
     // Inset the hairline so dividers painted above the panes cannot cover it.
     let ring = (several && focused).then(|| {
@@ -3556,13 +3758,84 @@ fn render_leaf(pane: &Entity<TerminalPane>, tab: &Tab, chrome: Chrome, cx: &App)
         // Cached: output in one pane doesn't re-render its siblings.
         .child(AnyView::from(pane.clone()).cached(StyleRefinement::default().size_full()))
         // A sibling, not a child, of the pane's view: a blink redraws only the cursor.
-        .child(
-            AnyView::from(pane.read(cx).cursor().clone())
-                .cached(StyleRefinement::default().absolute().inset_0()),
-        )
+        .child(AnyView::from(cursor).cached(StyleRefinement::default().absolute().inset_0()))
         .children(dim)
         .children(ring)
+        .children(offer)
         .into_any_element()
+}
+
+fn agent_hook_banner(
+    pane: &Entity<TerminalPane>,
+    agent: Agent,
+    state: AgentHookState,
+    chrome: Chrome,
+    cx: &mut Context<Workspace>,
+) -> impl IntoElement {
+    div()
+        .id(ElementId::NamedInteger(
+            "agent-hooks".into(),
+            pane.entity_id().as_u64(),
+        ))
+        .debug_selector(|| "agent-hooks".to_owned())
+        .absolute()
+        .top(px(SPLIT_BUTTONS_HEIGHT + 8.))
+        .right_2()
+        .flex()
+        .items_center()
+        .gap_2()
+        .p_1()
+        .pl_3()
+        .rounded_md()
+        .border_1()
+        .border_color(chrome.divider)
+        .bg(chrome.banner)
+        .text_size(px(11.))
+        .text_color(chrome.text)
+        .occlude()
+        .child(format!("Integrate {}", agent.label()))
+        .child(
+            div()
+                .id(ElementId::NamedInteger(
+                    "agent-hooks-install".into(),
+                    pane.entity_id().as_u64(),
+                ))
+                .debug_selector(|| "agent-hooks-install".to_owned())
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|style| style.bg(chrome.accent).text_color(on_accent()))
+                .child(if state == AgentHookState::Installing {
+                    "Installing…"
+                } else {
+                    "Install"
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    if state != AgentHookState::Installing {
+                        this.install_agent_hooks(agent, cx);
+                    }
+                })),
+        )
+        .child(
+            div()
+                .id(ElementId::NamedInteger(
+                    "agent-hooks-dismiss".into(),
+                    pane.entity_id().as_u64(),
+                ))
+                .debug_selector(|| "agent-hooks-dismiss".to_owned())
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|style| style.bg(chrome.accent).text_color(on_accent()))
+                .child("Dismiss")
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.decline_agent_hooks(agent, cx);
+                })),
+        )
 }
 
 fn render_split(
@@ -3570,6 +3843,7 @@ fn render_split(
     tab: &Tab,
     now: Instant,
     chrome: Chrome,
+    agent_hooks: &HashMap<Agent, AgentHookState>,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     // A moving split moves no layout: each pane is laid out at the box it lands in and slides
@@ -3603,10 +3877,14 @@ fn render_split(
             }
         });
         slide(
-            div()
-                .absolute()
-                .inset_0()
-                .child(landed.child(render_node(node, tab, now, chrome, cx))),
+            div().absolute().inset_0().child(landed.child(render_node(
+                node,
+                tab,
+                now,
+                chrome,
+                agent_hooks,
+                cx,
+            ))),
             horizontal,
             divider_at,
             landing,
@@ -4590,6 +4868,7 @@ impl Render for Workspace {
                 tab,
                 now,
                 chrome,
+                &self.agent_hooks,
                 cx,
             ));
             animate_tab_show(base, tab.id)
@@ -6199,6 +6478,99 @@ mod tests {
             Workspace::go_to_clicked_notifications(heard, window, cx);
         });
         clicks
+    }
+
+    #[gpui::test]
+    fn an_agent_hook_offer_stays_until_dismissed_and_leaves_with_the_job(cx: &mut TestAppContext) {
+        let (workspace, cx) = workspace(cx);
+        workspace.update(cx, |this, _| {
+            this.agent_hooks
+                .insert(Agent::Claude, AgentHookState::Offer);
+        });
+        let pane = workspace.read_with(cx, |this, _| this.tabs[0].focused.clone());
+        pane.update(cx, |pane, cx| {
+            pane.set_agent_for_test(Some(Agent::Claude), cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-hooks").is_some());
+
+        let dismiss = cx.debug_bounds("agent-hooks-dismiss").unwrap();
+        click(cx, dismiss.center(), MouseButton::Left, 1);
+        cx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(cx, |this, _| this.agent_hooks[&Agent::Claude]),
+            AgentHookState::Declined
+        );
+        // Debug bounds accumulate across frames; the workspace state proves removal.
+
+        workspace.update(cx, |this, _| {
+            this.agent_hooks
+                .insert(Agent::Claude, AgentHookState::Offer);
+        });
+        pane.update(cx, |pane, cx| {
+            pane.set_agent_for_test(Some(Agent::Claude), cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-hooks").is_some());
+        pane.update(cx, |pane, cx| pane.set_agent_for_test(None, cx));
+        cx.run_until_parked();
+        assert!(pane.read_with(cx, |pane, _| pane.info().job.is_none()));
+    }
+
+    #[gpui::test]
+    fn dismissing_during_an_install_survives_its_result(cx: &mut TestAppContext) {
+        let (workspace, cx) = workspace(cx);
+        workspace.update(cx, |this, _| {
+            for result in [Ok(()), Err(String::from("read-only settings"))] {
+                this.agent_hooks
+                    .insert(Agent::Killi, AgentHookState::Declined);
+                this.finish_agent_hook_install(Agent::Killi, result);
+                assert_eq!(this.agent_hooks[&Agent::Killi], AgentHookState::Declined);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn installed_agent_hooks_do_not_offer_again(cx: &mut TestAppContext) {
+        let (workspace, cx) = workspace(cx);
+        workspace.update(cx, |this, _| {
+            this.agent_hooks
+                .insert(Agent::Omp, AgentHookState::Installed);
+        });
+        let pane = workspace.read_with(cx, |this, _| this.tabs[0].focused.clone());
+        workspace.update(cx, |this, _| {
+            this.pane_agents.insert(pane.entity_id(), Agent::Omp);
+        });
+        pane.update(cx, |pane, cx| pane.set_agent_for_test(Some(Agent::Omp), cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-hooks").is_none());
+    }
+
+    #[gpui::test]
+    fn native_and_hook_notifications_of_one_kind_coalesce(cx: &mut TestAppContext) {
+        let (workspace, cx) = workspace(cx);
+        let pane = workspace.read_with(cx, |this, _| this.tabs[0].focused.clone());
+        cx.deactivate_window();
+        for (title, body) in [
+            ("", "killi: Done · 12s"),
+            ("killi", "Done"),
+            ("Claude", "Error: API down"),
+            ("Claude", "Failed"),
+            ("OMP", "Blocked: Approval: bash"),
+            ("", "Waiting for your answer"),
+        ] {
+            pane.update(cx, |_, cx| {
+                cx.emit(PaneEvent::Notified(kil_term::Notification {
+                    title: title.into(),
+                    body: body.into(),
+                }));
+            });
+        }
+        cx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(cx, |this, _| this.notification_posts),
+            3
+        );
     }
 
     #[gpui::test]

@@ -3,6 +3,11 @@
 //! them. alacritty's parser drops OSCs it doesn't know, so these are picked out of the bytes
 //! beside it, across reads that split a sequence.
 
+use std::{
+    fs::OpenOptions,
+    io::{self, Write},
+};
+
 /// How many bytes of an unfinished sequence are kept for the next read before it is given
 /// up as not a notification.
 const MAX_CARRY: usize = 4096;
@@ -14,6 +19,60 @@ pub struct Notification {
     pub title: String,
     /// The text to show.
     pub body: String,
+}
+
+const MAX_TITLE_BYTES: usize = 128;
+const MAX_BODY_BYTES: usize = 1024;
+
+/// Writes a notification to the nearest ancestor's controlling terminal as OSC 777.
+///
+/// Hook processes normally have no terminal of their own, so their parent chain is searched
+/// without starting `ps`. Control characters in the notification are replaced with spaces and
+/// long fields are truncated before the sequence is written.
+///
+/// Returns `Ok(false)` when no process in the bounded ancestor chain has a controlling terminal.
+///
+/// # Errors
+///
+/// Returns an error if the terminal device cannot be resolved under `/dev`, opened for writing,
+/// or written in full.
+pub fn post_to_ancestor_tty(notification: &Notification) -> io::Result<bool> {
+    let Some(tty) = crate::proc_info::ancestor_tty() else {
+        return Ok(false);
+    };
+    let path = crate::proc_info::tty_path(tty)?;
+    let mut file = OpenOptions::new().write(true).open(path)?;
+    file.write_all(osc777(notification).as_bytes())?;
+    Ok(true)
+}
+
+fn osc777(notification: &Notification) -> String {
+    let mut sequence = String::from("\x1b]777;notify;");
+    sequence.push_str(&sanitized(&notification.title, MAX_TITLE_BYTES));
+    sequence.push(';');
+    sequence.push_str(&sanitized(&notification.body, MAX_BODY_BYTES));
+    sequence.push('\x07');
+    sequence
+}
+
+fn sanitized(text: &str, max_bytes: usize) -> String {
+    let mut clean = String::with_capacity(text.len().min(max_bytes));
+    let mut truncated = false;
+    for ch in text.chars() {
+        let ch = if ch.is_control() { ' ' } else { ch };
+        if clean.len() + ch.len_utf8() > max_bytes {
+            truncated = true;
+            break;
+        }
+        clean.push(ch);
+    }
+    if truncated {
+        while clean.len() + '…'.len_utf8() > max_bytes {
+            clean.pop();
+        }
+        clean.push('…');
+    }
+    clean
 }
 
 /// Picks notifications out of a session's output, one read at a time.
@@ -125,6 +184,47 @@ mod tests {
             title: title.into(),
             body: body.into(),
         }]
+    }
+
+    #[test]
+    fn an_outgoing_notification_is_a_scannable_osc_777() {
+        let notification = Notification {
+            title: "Killi".into(),
+            body: "Build finished".into(),
+        };
+        let sequence = osc777(&notification);
+        assert_eq!(sequence, "\x1b]777;notify;Killi;Build finished\x07");
+        assert_eq!(
+            Scanner::default().scan(sequence.as_bytes()),
+            vec![notification]
+        );
+    }
+
+    #[test]
+    fn outgoing_text_cannot_inject_terminal_controls() {
+        let notification = Notification {
+            title: "Killi\x07\n".into(),
+            body: "done\x1b]9;fake\x07".into(),
+        };
+        let sequence = osc777(&notification);
+        assert_eq!(sequence, "\x1b]777;notify;Killi  ;done ]9;fake \x07");
+        assert_eq!(sequence.matches('\x1b').count(), 1);
+        assert_eq!(sequence.matches('\x07').count(), 1);
+    }
+
+    #[test]
+    fn outgoing_text_is_truncated_on_utf8_boundaries() {
+        let notification = Notification {
+            title: "t".repeat(MAX_TITLE_BYTES * 2),
+            body: "界".repeat(MAX_BODY_BYTES),
+        };
+        let parsed = Scanner::default()
+            .scan(osc777(&notification).as_bytes())
+            .remove(0);
+        assert_eq!(parsed.title.len(), MAX_TITLE_BYTES);
+        assert!(parsed.title.ends_with('…'));
+        assert!(parsed.body.len() <= MAX_BODY_BYTES);
+        assert!(parsed.body.ends_with('…'));
     }
 
     /// The scan this replaced: a `windows(2)` walk for `ESC ]` over every byte. Kept as the

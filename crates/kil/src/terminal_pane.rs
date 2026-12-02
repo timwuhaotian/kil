@@ -22,6 +22,8 @@ use kil_term::{
     Transcript, ViewportCell,
 };
 
+#[cfg(test)]
+use crate::agents::Agent;
 use crate::{
     keys, links,
     restore::{self, SavedPane},
@@ -424,6 +426,12 @@ impl TerminalPane {
 
     pub fn info(&self) -> &PaneInfo {
         &self.info
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_agent_for_test(&mut self, agent: Option<Agent>, cx: &mut Context<Self>) {
+        self.info.job = agent.map(|agent| agent.name().into());
+        cx.emit(PaneEvent::InfoChanged);
     }
 
     /// Whether a phone is attached to this pane's session.

@@ -47,6 +47,10 @@ owns every process, PID and file descriptor it creates.
   naming the job, tab and folder it came from — and the tab gets the dot; clicking the
   notification brings Kil forward and goes to the pane that sent it. The first one asks
   macOS for permission.
+- **Coding-agent hooks.** Opening killi, Claude Code or OMP offers a small **Integrate**
+  banner in that pane when Kil's hooks are absent. **Install** adds done, error and input-needed
+  notifications without changing your other hooks; **Dismiss** remembers your choice. killi and
+  OMP load them on their next launch. Notifications stay Kil's own and return to the sending pane.
 - **Split panes** that animate open and closed, with the keys or the two buttons at the top
   right of the tab. A new pane opens where the pane it split is. They share the tab evenly
   whenever a pane comes or goes. Drag the dividers; the focused pane is the bright one, with

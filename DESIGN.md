@@ -58,6 +58,7 @@ Build status:
 | A26 | Double-clicking the sidebar's top strip (the title bar the window doesn't draw, where the traffic lights are) does what System Settings ▸ Desktop & Dock says a title-bar double-click does: by default the window fills the screen, and the next double-click puts it back. | Manual (CGEvent double-click, window bounds before and after). |
 | A27 | Kil updates itself (§15). Five seconds after launch and every six hours, with `auto_update` on (the default), it reads `releases/latest.toml` on `main`; for a newer version it downloads the DMG and keeps its app only if the SHA-256, the version, the Developer ID team (the running app's) and Apple's notarization all check out. Quitting Kil, however it quits, then replaces the bundle, so the next launch is the new version; running jobs keep running in the session server. Once a periodic check has a release ready, the update window opens on its own and asks **Update to Kil x.y.z?**, listing the changelog entries for every version in between; saying **Later** leaves the install-on-quit behavior untouched, and the ask happens once per run. **Kil ▸ Check for Updates…** (or **Check Now** in Settings) opens the same window at once and follows the check (checking, the download's bytes against its size, verifying) to the same ask, or says it is up to date, or why it can't update; the menu item becomes **Restart to Update to x.y.z**, which quits without asking about jobs and reopens the new app. An ad-hoc-signed build, a bare binary and a copy run from the DMG never replace themselves. | `update` tests (the committed release passes every check, the download reports its bytes, the swap), `update_window` test (the window follows a check to **Later**) + manual: a Developer ID build labelled older updates on quit. |
 | A28 | Cmd-click on a link opens it in the default browser: a bare URL, a markdown link clicked on its text, or a program's OSC 8 hyperlink. A plain click still selects. | `command_click_should_open_the_link_under_the_pointer`, `links` unit tests, `hyperlink_at_should_read_the_osc8_link_under_a_cell`. |
+| A32 | When a pane's foreground job is `killi`, `claude` or `omp` and Kil's hooks are absent, a small **Integrate** banner stays at the pane's top right until the job leaves. **Install** merges only Kil-owned done/error/blocked hooks into killi or Claude's user `settings.json`, or writes Kil's own OMP extension; existing settings and hooks survive, bad JSON is untouched, and repeat installs add nothing. **Dismiss** remembers the agent in `~/.config/kil/agent-hooks.toml`. Hook processes find their ancestor's TTY and write a sanitized OSC 777, so background notifications and clicks use the ordinary pane path; native and hook reports of the same kind coalesce for 2 seconds, and outside Kil hooks do nothing. killi and OMP load the integration on their next launch. | `agents`, CLI, notification and `workspace` tests + a real-PTY hook delivery check. |
 
 ### Non-goals (v1)
 These are left out and can be added later:
@@ -71,6 +72,7 @@ These are left out and can be added later:
 - Intel and universal builds (arm64 only).
 - The Mac App Store, because a terminal can't run in the App Sandbox (§11).
 - Reading the system "Reduce motion" setting (the motion scale hook exists; see §7).
+- Agent-hook detection through wrapper process trees, per-launch alternate agent config directories, and OMP named profiles; A32 handles the exact foreground executable and user-level configuration.
 
 ---
 
@@ -137,6 +139,7 @@ kil/
 │     ├─ src/keys.rs          keystroke → PTY bytes (modes, option-as-meta)
 │     ├─ src/config.rs        config.toml
 │     ├─ src/notify.rs        a program's notification as a macOS one, and the click on it (§Unsafe)
+│     ├─ src/agents.rs        opt-in killi/Claude/OMP hook installation and payload mapping (A32)
 │     └─ src/theme.rs
 ├─ packaging/                 Info.plist, kil.entitlements, AppIcon.icns   (M6)
 └─ scripts/release.sh         build → sign → notarize → staple → releases/*.dmg (local, no CI)

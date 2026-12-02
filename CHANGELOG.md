@@ -6,6 +6,14 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-03
+
+- **Opt-in hooks for coding agents.** A pane running killi, Claude Code or OMP now keeps a
+  small **Integrate** banner while Kil's hooks are absent. **Install** preserves existing settings
+  and adds done, error and input-needed notifications; **Dismiss** remembers the choice. Hooks
+  write OSC 777 to their pane's terminal, so a notification still belongs to Kil and its click
+  returns to that pane. killi and OMP integrations start with their next launch.
+
 ## 0.1.3 — 2026-12-02
 
 - **Panes show their shell without a click.** A tab fades in when it opens or is switched to,

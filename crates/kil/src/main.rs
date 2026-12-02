@@ -1,5 +1,6 @@
 //! Kil: a native macOS terminal.
 
+mod agents;
 mod cli;
 mod config;
 mod keymap;
@@ -405,6 +406,10 @@ fn run_command(args: &[std::ffi::OsString]) -> bool {
             serve(&dir);
             true
         }
+        cli::Command::AgentHook { agent } => {
+            agent_hook(&agent);
+            true
+        }
         cli::Command::Remote {
             host,
             port,
@@ -418,6 +423,27 @@ fn run_command(args: &[std::ffi::OsString]) -> bool {
             }
             true
         }
+    }
+}
+
+/// Observational hooks never change the agent's answer: no stdout, no nonzero exit.
+fn agent_hook(agent: &str) {
+    use std::io::Read;
+
+    let mut input = String::new();
+    if std::io::stdin()
+        .take(1024 * 1024)
+        .read_to_string(&mut input)
+        .is_err()
+        || std::env::var_os("TERM_PROGRAM").as_deref() != Some(std::ffi::OsStr::new("kil"))
+    {
+        return;
+    }
+    let Some(agent) = agents::Agent::from_job(agent) else {
+        return;
+    };
+    if let Some(notification) = agent.notification(&input) {
+        let _ = kil_term::post_to_ancestor_tty(&notification);
     }
 }
 

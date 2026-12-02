@@ -33,6 +33,7 @@ objc2-user-notifications.workspace = true
 # svg renderer and a second copy of `image` (0.24) for no caller.
 qrcode = { version = "0.13", default-features = false }
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
 
 [dev-dependencies]

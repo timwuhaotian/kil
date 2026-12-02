@@ -32,7 +32,7 @@ mod wire;
 pub use child::{live_children, wait_for_children};
 pub use error::SpawnError;
 pub use events::SessionEvent;
-pub use notify::Notification;
+pub use notify::{Notification, post_to_ancestor_tty};
 pub use proc_info::{ForegroundProcess, Job, Pid, ProcIdentity, TtyId};
 pub use reaper::expedite_reaping;
 pub use remote::Client;
