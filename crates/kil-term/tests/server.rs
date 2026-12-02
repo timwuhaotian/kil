@@ -779,10 +779,34 @@ fn an_attach_should_take_a_scrollback_bigger_than_the_high_water_mark() {
     config.size.cols = 512;
     config.scrollback_lines = 10_000;
     drop(spawn(&client, "a-1", &config));
-    assert!(wait_until(Duration::from_secs(60), || done.exists()));
+    assert!(wait_until(Duration::from_secs(10), || done.exists()));
     let (_stream, frames) = raw_attach(&dir, "a-1", false);
     std::fs::write(&go, b"").unwrap();
     assert!(output_reaches(&frames, "AFTER-THE-STATE"));
+    client.stop_all().unwrap();
+}
+
+#[test]
+fn a_paste_bigger_than_a_frame_should_arrive_whole() {
+    // A paste past the wire's frame limit goes up as several Input frames, which the server
+    // appends in order: as one frame it would trip the limit, drop the connection and lose
+    // the paste (DESIGN.md §14.4).
+    let (dir, client) = server("big-paste");
+    drop(spawn(&client, "a-1", &sh("exec /bin/cat")));
+    let (_stream, frames) = raw_attach(&dir, "a-1", false);
+    let session = attach(&client, "a-1");
+    let line =
+        b"0123456789abcdef;0123456789abcdef;0123456789abcdef;0123456789abcdef;0123456789ab\n";
+    let mut paste = Vec::with_capacity((17 << 20) + 128);
+    while paste.len() < (17 << 20) {
+        paste.extend_from_slice(line);
+    }
+    paste.extend_from_slice(b"PASTE-END\n");
+    session.write(paste);
+    assert!(
+        output_reaches(&frames, "PASTE-END"),
+        "a 17 MiB paste must reach the program whole"
+    );
     client.stop_all().unwrap();
 }
 

@@ -489,6 +489,7 @@ mod tests {
 
     #[test]
     fn render_cell_should_stay_small() {
-        assert!(std::mem::size_of::<RenderCell>() <= 16);
+        // `char`, two 3-byte rgb colors and `u16` flags (DESIGN.md §5.3).
+        assert!(std::mem::size_of::<RenderCell>() <= 12);
     }
 }
