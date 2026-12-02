@@ -6,6 +6,13 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
 
 ## Unreleased
 
+## 0.1.3 — 2026-12-02
+
+- **Panes show their shell without a click.** A tab fades in when it opens or is switched to,
+  and a pane cached during the fade kept replaying its nearly transparent first frame, so an
+  idle shell (every restored tab at launch) stayed blank until clicked. A cached pane now draws
+  again whenever the opacity around it changes, and replays once the fade is over.
+
 ## 0.1.2 — 2026-12-02
 
 - **No more crash at launch.** Kil 0.1.1 could abort a few seconds after opening, and panes

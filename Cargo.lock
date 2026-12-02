@@ -2963,7 +2963,7 @@ dependencies = [
 
 [[package]]
 name = "kil"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "async-io",
@@ -2985,7 +2985,7 @@ dependencies = [
 
 [[package]]
 name = "kil-remote"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -3001,7 +3001,7 @@ dependencies = [
 
 [[package]]
 name = "kil-term"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "alacritty_terminal",
  "libc",
