@@ -16,7 +16,7 @@ use std::{
 
 use alacritty_terminal::{
     event::{EventListener, WindowSize},
-    grid::{Dimensions, Scroll},
+    grid::{Dimensions, Row, Scroll},
     index::{Column, Line, Point, Side},
     selection::{Selection, SelectionType},
     sync::FairMutex,
@@ -242,11 +242,13 @@ fn is_remote_active(clients: usize, last_input: Option<Instant>, now: Instant) -
 /// Memory a session holds: its grid, and the program running in it (DESIGN.md §5.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryUsage {
-    /// Lines of scrollback currently stored.
+    /// Lines of scrollback currently stored: the primary screen's, still counted while a
+    /// full-screen program parks it off the active grid.
     pub history_lines: usize,
     /// Grid width.
     pub columns: usize,
-    /// Bytes of cell storage: `(history + visible) × columns × size_of::<Cell>()`.
+    /// Bytes of cell storage: `2 × (history + visible) × columns × size_of::<Cell>()` —
+    /// the server's Term and the app's mirror each hold a grid (DESIGN.md §14.4).
     pub grid_bytes: usize,
     /// Resident memory of the session's program and everything it started.
     pub process_bytes: u64,
@@ -546,6 +548,14 @@ impl Session {
         InputMode(*self.term.lock().mode())
     }
 
+    /// Whether the program wants a blinking cursor (DECSCUSR odd, `?12h`): one short
+    /// terminal lock, so a blink-state change flips the view's one bit instead of
+    /// snapshotting the whole viewport for it.
+    #[must_use]
+    pub fn cursor_blinking(&self) -> bool {
+        self.term.lock().cursor_style().blinking
+    }
+
     /// Reads input encoding and prepares the view for a keystroke under one terminal lock.
     /// A live, unselected viewport takes the fast path without dirtying a fresh snapshot.
     #[must_use]
@@ -641,18 +651,18 @@ impl Session {
             .filter(|text| !text.is_empty())
     }
 
-    /// Memory this session holds: its grid, and the program running in it.
+    /// Memory this session holds: its grids, and the program running in it.
     #[must_use]
     pub fn memory(&self) -> MemoryUsage {
         // Before the lock: the process tree is walked in the kernel, not in the terminal.
         let process_bytes = self.process_memory();
-        let term = self.term.lock();
-        let (history_lines, columns) = (term.history_size(), term.columns());
-        let grid_bytes = (history_lines + term.screen_lines()) * columns * size_of::<Cell>();
+        let mut term = self.term.lock();
+        let history = history_lines(&mut term);
+        let columns = term.columns();
         MemoryUsage {
-            history_lines,
+            history_lines: history,
             columns,
-            grid_bytes,
+            grid_bytes: grid_bytes(history, columns, term.screen_lines()),
             process_bytes,
         }
     }
@@ -660,11 +670,10 @@ impl Session {
     /// What [`Self::memory`] reads, with the process tree left to [`MemoryProbe::read`].
     #[must_use]
     pub fn memory_probe(&self) -> MemoryProbe {
-        let term = self.term.lock();
+        let mut term = self.term.lock();
+        let history = history_lines(&mut term);
         MemoryProbe {
-            grid_bytes: (term.history_size() + term.screen_lines())
-                * term.columns()
-                * size_of::<Cell>(),
+            grid_bytes: grid_bytes(history, term.columns(), term.screen_lines()),
             shell: self.shell,
         }
     }
@@ -726,6 +735,52 @@ fn prepare_for_wheel<T: EventListener>(term: &mut Term<T>, lines: i32) -> (Input
     }
     term.scroll_display(Scroll::Delta(lines));
     (mode, true)
+}
+
+fn line_at(line: usize) -> Line {
+    Line(i32::try_from(line).unwrap_or(i32::MAX))
+}
+
+/// The scrollback the terminal holds, in lines: the active grid's history, or — while a
+/// full-screen program shows the alternate screen — the parked primary grid's, which
+/// alacritty exposes only through the active one. The screens are swapped for the read and
+/// put back exactly, the way the state stream copies the parked grid (DESIGN.md §14.5), so
+/// the ledger counts what the pane holds instead of a parked screen's 0 (DESIGN.md §5.2).
+fn history_lines<T: EventListener>(term: &mut Term<T>) -> usize {
+    let active = term.history_size();
+    if !term.mode().contains(TermMode::ALT_SCREEN) {
+        return active;
+    }
+    // Entering the alternate screen resets it, so its rows, cursor and saved cursor are
+    // copied out first and put back after the second swap. The selection goes with them:
+    // every swap drops it.
+    let rows: Vec<Row<Cell>> = (0..term.screen_lines())
+        .map(|line| term.grid()[line_at(line)].clone())
+        .collect();
+    let cursor = term.grid().cursor.clone();
+    let saved = term.grid().saved_cursor.clone();
+    let selection = term.selection.take();
+    term.swap_alt();
+    let parked = term.history_size();
+    term.swap_alt();
+    {
+        let grid = term.grid_mut();
+        for (line, row) in rows.into_iter().enumerate() {
+            grid[line_at(line)] = row;
+        }
+        grid.cursor = cursor;
+        grid.saved_cursor = saved;
+    }
+    term.selection = selection;
+    // Whichever grid holds the scrollback now: the parked one while the alternate screen
+    // hides it.
+    active.max(parked)
+}
+
+/// Bytes of cell storage for one session's grids: the server's Term and the app's mirror
+/// each store the scrollback and the screen (DESIGN.md §14.4), so the cost counts twice.
+fn grid_bytes(history: usize, columns: usize, rows: usize) -> usize {
+    2 * (history + rows) * columns * size_of::<Cell>()
 }
 
 fn grid_point(term: &Term<EventProxy>, cell: ViewportCell) -> (Point, Side) {
@@ -793,6 +848,29 @@ mod tests {
 
         let (_, changed_again) = prepare_for_key(&mut term);
         assert!(!changed_again, "a second key takes the clean fast path");
+    }
+
+    #[test]
+    fn history_lines_should_count_the_parked_grid_and_leave_the_screen_alone() {
+        let mut term = Term::new(term_config(100), &SIZE, VoidListener);
+        replay(&mut term, b"one\r\ntwo\r\nthree\r\nfour");
+        let parked = term.history_size();
+        assert!(parked > 0, "the two-row screen parks the first lines");
+        replay(&mut term, b"\x1b[?1049h\x1b[HXY");
+        term.selection = Some(Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(0)),
+            Side::Left,
+        ));
+        assert_eq!(history_lines(&mut term), parked);
+        assert_eq!(history_lines(&mut term), parked);
+        // The read leaves the alternate screen, its cells and the selection as they were.
+        assert!(term.mode().contains(TermMode::ALT_SCREEN));
+        assert_eq!(term.grid()[Line(0)][Column(0)].c, 'X');
+        assert_eq!(term.grid()[Line(0)][Column(1)].c, 'Y');
+        assert!(term.selection.is_some());
+        replay(&mut term, b"\x1b[?1049l");
+        assert_eq!(history_lines(&mut term), parked);
     }
 
     #[test]

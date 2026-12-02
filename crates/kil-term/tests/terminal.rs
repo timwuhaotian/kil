@@ -77,7 +77,28 @@ fn memory_should_follow_cells_formula() {
         .history_lines
         > 250));
     let usage = probe.session.memory();
-    assert_eq!(usage.grid_bytes, (usage.history_lines + 24) * 80 * 24);
+    // Two Terms hold the scrollback: the server's and the mirror's (DESIGN.md §14.4).
+    assert_eq!(usage.grid_bytes, 2 * (usage.history_lines + 24) * 80 * 24);
+}
+
+#[test]
+fn memory_should_count_history_parked_on_the_alternate_screen() {
+    let probe = start(&sh(
+        "seq 1 300; printf '\\033[?1049h'; printf 'FULL'; exec /bin/sleep 600",
+    ));
+    // The scrollback is stored even while the alternate screen hides it.
+    assert!(wait_until(Duration::from_secs(5), || {
+        probe.session.input_mode().alt_screen() && probe.session.memory().history_lines > 250
+    }));
+    let usage = probe.session.memory();
+    assert!(
+        usage.history_lines > 250,
+        "the parked scrollback is not counted: {}",
+        usage.history_lines
+    );
+    assert_eq!(usage.grid_bytes, 2 * (usage.history_lines + 24) * 80 * 24);
+    // The reads leave the alternate screen as the program drew it.
+    assert!(screen(&probe.session).contains("FULL"));
 }
 
 #[test]

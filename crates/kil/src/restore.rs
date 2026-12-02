@@ -153,6 +153,9 @@ pub struct Store {
     /// A hash of each pane's screen as last written. A pane that printed without changing
     /// what it shows (a prompt drawn again, a spinner) is offered again at every save.
     screens: Arc<Mutex<HashMap<String, u64>>>,
+    /// One save at a time, so two overlapping saves can't each skip or record the other's
+    /// screen of the same pane.
+    save_lock: Arc<Mutex<()>>,
 }
 
 impl Store {
@@ -174,6 +177,7 @@ impl Store {
             taken: Arc::new(AtomicU64::new(0)),
             written: Arc::default(),
             screens: Arc::default(),
+            save_lock: Arc::default(),
         }
     }
 
@@ -237,6 +241,13 @@ impl Store {
         saved: &SavedWorkspace,
         screens: &[(String, Transcript)],
     ) -> Result<(), String> {
+        // One save at a time: rendering and writing may take a while, and a second save
+        // overlapping it could write the same pane's screen between this save's check and
+        // its record. Saves run on background threads, so waiting here blocks no window.
+        let _save = self
+            .save_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let fail = |err: io::Error| format!("session.toml: {err}");
         fs::create_dir_all(self.dir.join("panes")).map_err(fail)?;
         // Rendered now, from the live terminals: a late write is never older than an early one.
@@ -312,17 +323,17 @@ impl Store {
     }
 
     /// Writes `bytes` as pane `id`'s screen, unless they are what its file already holds.
+    /// The lock is not held across the write: a slow disk must not block a `clear` on the UI
+    /// thread, and the saves themselves are serialized by [`Self::save`]'s lock.
     fn write_screen(&self, id: &str, bytes: &[u8]) -> io::Result<()> {
         let mut hasher = DefaultHasher::new();
         bytes.hash(&mut hasher);
         let hash = hasher.finish();
-        // Held across the write, so two saves can't each skip or record the other's.
-        let mut screens = self.screens();
-        if screens.get(id) == Some(&hash) {
+        if self.screens().get(id) == Some(&hash) {
             return Ok(());
         }
         write_whole(&self.transcript_path(id), bytes)?;
-        screens.insert(id.to_owned(), hash);
+        self.screens().insert(id.to_owned(), hash);
         Ok(())
     }
 }

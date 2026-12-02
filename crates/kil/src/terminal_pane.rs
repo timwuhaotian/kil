@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    cell::RefCell,
     ops::Range,
     path::PathBuf,
     process::ExitStatus,
@@ -71,6 +72,10 @@ pub struct Launch {
     pub rerun: Option<String>,
     /// The saved screen, painted before the shell starts.
     pub replay: Vec<u8>,
+    /// A store whose saved screen for [`Self::id`] is read when the pane spawns, in place of
+    /// [`Self::replay`]: `Workspace::restore` must not read every pane's `.ansi` on the UI
+    /// thread (DESIGN.md §4.9).
+    pub screen: Option<restore::Store>,
 }
 
 /// What the sidebar shows for a pane.
@@ -247,6 +252,8 @@ pub struct TerminalPane {
     start_dir: Option<PathBuf>,
     /// A job from the last launch, typed into the shell once it is ready (DESIGN.md §4.9).
     rerun: Option<String>,
+    /// [`Self::saved`] as last computed, since the info or job last changed (DESIGN.md §5.2).
+    saved: RefCell<Option<SavedPane>>,
     /// Output arrived since the screen was last taken for saving.
     screen_changed: bool,
     /// How many times the grid was laid out: once per redraw of this pane's view.
@@ -260,6 +267,21 @@ pub struct TerminalPane {
 }
 
 impl EventEmitter<PaneEvent> for TerminalPane {}
+
+/// A new pane's session config: the grid it opens at, its directory, scrollback and the
+/// saved screen to paint before the shell starts (DESIGN.md §4.9).
+fn launch_config(cwd: Option<&PathBuf>, replay: Vec<u8>, cx: &App) -> SessionConfig {
+    let mut config = SessionConfig::new(GridSize {
+        rows: 24,
+        cols: 80,
+        cell_width: 8,
+        cell_height: 16,
+    });
+    config.cwd = cwd.cloned();
+    config.scrollback_lines = cx.global::<Settings>().scrollback_lines;
+    config.replay = replay;
+    config
+}
 
 impl Focusable for TerminalPane {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -275,16 +297,9 @@ impl TerminalPane {
             cwd,
             rerun,
             replay,
+            screen,
         } = launch;
-        let mut config = SessionConfig::new(GridSize {
-            rows: 24,
-            cols: 80,
-            cell_width: 8,
-            cell_height: 16,
-        });
-        config.cwd.clone_from(&cwd);
-        config.scrollback_lines = cx.global::<Settings>().scrollback_lines;
-        config.replay = replay;
+        let mut config = launch_config(cwd.as_ref(), replay, cx);
         config.palette = cx.global::<Theme>().terminal.clone();
 
         let (tx, rx) = mpsc::unbounded();
@@ -303,6 +318,11 @@ impl TerminalPane {
                     }
                     Err(err) => return Err(kil_term::SpawnError::Server(err)),
                 }
+            }
+            if let Some(store) = screen {
+                // The saved screen, read here rather than in restore() on the UI thread
+                // (DESIGN.md §4.9).
+                config.replay = store.transcript(&session_id);
             }
             client.spawn(&session_id, &config, sink)
         });
@@ -368,6 +388,7 @@ impl TerminalPane {
             id,
             start_dir: cwd,
             rerun,
+            saved: RefCell::new(None),
             screen_changed: false,
             #[cfg(test)]
             layouts: 0,
@@ -449,8 +470,12 @@ impl TerminalPane {
     }
 
     /// What to reopen here at the next launch: the shell's directory and its foreground job,
-    /// or the job still waiting to be re-run.
+    /// or the job still waiting to be re-run. Probed once per change, not once per save: the
+    /// probes walk the kernel (DESIGN.md §5.2), and a save tick asks every pane every 2 s.
     pub fn saved(&self) -> SavedPane {
+        if let Some(saved) = self.saved.borrow().as_ref() {
+            return saved.clone();
+        }
         let session = self.session.as_ref();
         let cwd = session
             .and_then(Session::shell_cwd)
@@ -460,11 +485,13 @@ impl TerminalPane {
             job.command_line
                 .or_else(|| restore::command_line(&job.args))
         });
-        SavedPane {
+        let saved = SavedPane {
             id: self.id.clone(),
             cwd: cwd.and_then(|dir| dir.into_os_string().into_string().ok()),
             command,
-        }
+        };
+        *self.saved.borrow_mut() = Some(saved.clone());
+        saved
     }
 
     #[cfg(test)]
@@ -534,6 +561,7 @@ impl TerminalPane {
             return;
         }
         if let Some(command) = self.rerun.take() {
+            self.saved = RefCell::new(None);
             let mut bytes = keys::paste(&command, bracketed);
             bytes.push(b'\r');
             session.write(bytes);
@@ -556,6 +584,7 @@ impl TerminalPane {
         if let Some(session) = self.session.take() {
             session.close();
         }
+        self.saved = RefCell::new(None);
         self.status = Status::Closing;
     }
 
@@ -601,6 +630,7 @@ impl TerminalPane {
         if info != self.info {
             let finished = self.info.busy && !info.busy;
             self.info = info;
+            self.saved = RefCell::new(None);
             cx.emit(PaneEvent::InfoChanged);
             if finished {
                 cx.emit(PaneEvent::JobFinished);
@@ -609,6 +639,7 @@ impl TerminalPane {
     }
 
     fn attach(&mut self, result: Result<Session, kil_term::SpawnError>, cx: &mut Context<Self>) {
+        self.saved = RefCell::new(None);
         match result {
             Ok(session) => {
                 if let Some(grid) = self.grid {
@@ -665,9 +696,12 @@ impl TerminalPane {
                 SessionEvent::Ended => self.ended(cx),
                 SessionEvent::Bell => {}
                 SessionEvent::CursorBlinkingChange => {
-                    // DECSCUSR/`?12h` change no cells, so no Wakeup follows: take a fresh
-                    // snapshot for the new blink state on the next layout.
-                    self.stale = true;
+                    // DECSCUSR/`?12h` change no cells, so no Wakeup follows: flip the one
+                    // bit in place under one short lock, instead of snapshotting the whole
+                    // viewport for it (DESIGN.md §5.3).
+                    if let Some(session) = &self.session {
+                        self.frame.cursor_blinking = session.cursor_blinking();
+                    }
                     cx.notify();
                 }
             }
@@ -678,6 +712,7 @@ impl TerminalPane {
         if matches!(self.status, Status::Closing) {
             return;
         }
+        self.saved = RefCell::new(None);
         if self.exit_status.is_some_and(|status| status.success()) {
             cx.emit(PaneEvent::Closed);
         } else {
@@ -759,6 +794,7 @@ impl TerminalPane {
         let Some(session) = &self.session else { return };
         // Typing before the restored job ran: the user has taken the pane over.
         self.rerun = None;
+        self.saved = RefCell::new(None);
         if !pre_keyed {
             let _ = session.pre_key();
         }
@@ -1340,9 +1376,18 @@ impl InputHandler for TerminalInput {
         cx: &mut App,
     ) {
         self.pane.update(cx, |pane, cx| {
-            pane.marked_text = None;
-            if !text.is_empty() {
-                pane.send(text.as_bytes().to_vec(), cx);
+            if text.is_empty() {
+                pane.marked_text = None;
+            } else {
+                // The composition's own buffer carries the commit out, so typing through an
+                // IME allocates nothing per keystroke (DESIGN.md §6.4).
+                let mut bytes = pane
+                    .marked_text
+                    .take()
+                    .map_or_else(Vec::new, String::into_bytes);
+                bytes.clear();
+                bytes.extend_from_slice(text.as_bytes());
+                pane.send(bytes, cx);
             }
             cx.notify();
         });
@@ -1357,7 +1402,16 @@ impl InputHandler for TerminalInput {
         cx: &mut App,
     ) {
         self.pane.update(cx, |pane, cx| {
-            pane.marked_text = (!text.is_empty()).then(|| text.to_owned());
+            if text.is_empty() {
+                pane.marked_text = None;
+            } else {
+                // Refilled in place: a composition re-marks this several times per character
+                // (DESIGN.md §6.4).
+                let mut marked = pane.marked_text.take().unwrap_or_default();
+                marked.clear();
+                marked.push_str(text);
+                pane.marked_text = Some(marked);
+            }
             cx.notify();
         });
     }

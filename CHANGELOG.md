@@ -39,6 +39,18 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
   probes each session's kernel state once per listing, and a wheel notch takes one terminal
   lock.
 
+- **A cheaper save, quit and restore (performance pass, part 4).** Quitting no longer
+  freezes the window for up to a second: the stop-all round trip and the save's file
+  writes run in the background and the app quits when they land. A save tick asks each
+  pane for its state once per change instead of walking its processes every 2 s, saves
+  run one at a time so overlapping ones can't skip each other's screens, and a slow disk
+  write no longer blocks the UI. A launch that reattaches no longer reads the saved
+  screens it would throw away, and the rest are read when the pane spawns, not on the UI
+  thread. The memory figures now count both of a pane's terminals and the history parked
+  behind the alternate screen (they under-reported up to ~2×), a cursor shape change is
+  one lock instead of a full snapshot, and typing through an IME allocates nothing per
+  keystroke.
+
 ## 0.0.44 — 2026-11-30
 
 - **New app icon.** The `>_` of a prompt drawn in grains on a night plate, in the style of Tap's

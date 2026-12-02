@@ -189,13 +189,12 @@ struct MemoryState {
 }
 
 impl MemoryState {
-    /// The footer's swap line, empty while the system is not under pressure.
-    fn swap_line(&self) -> String {
-        if self.pressure == kil_term::system::Pressure::Normal {
-            String::new()
-        } else {
-            ratio_label(self.swap_used, self.swap_total)
-        }
+    /// The footer's swap line, as values rather than a built string: the gauge's rounding
+    /// (`ratio_label`), `None` while the system is not under pressure. Two states with
+    /// equal keys print the same line.
+    fn swap_line_key(&self) -> Option<(bool, u64, u64)> {
+        (self.pressure != kil_term::system::Pressure::Normal)
+            .then(|| ratio_rounding(self.swap_used, self.swap_total))
     }
 }
 
@@ -804,10 +803,7 @@ impl Workspace {
                 .unwrap_or(true)
         });
         // A system logout or restart terminates the app without our Quit flow.
-        let quitting = cx.on_app_quit(|this, cx| {
-            this.save_now(cx);
-            async {}
-        });
+        let quitting = cx.on_app_quit(Workspace::save_now);
         let moved = cx.observe_window_bounds(window, |this, window, cx| {
             this.frame = SavedWindow::of(window.window_bounds());
             this.schedule_save(cx);
@@ -962,10 +958,10 @@ impl Workspace {
                 let attach = live.remove(&id);
                 held_back |= !attach && !rerun && pane.command.is_some();
                 let launch = Launch {
-                    replay: store
-                        .as_ref()
-                        .map(|store| store.transcript(&id))
-                        .unwrap_or_default(),
+                    // The `.ansi` is read when the pane spawns, off the UI thread: only a
+                    // pane that doesn't attach ever shows it (DESIGN.md §4.9).
+                    replay: Vec::new(),
+                    screen: store.clone().filter(|_| !attach),
                     id,
                     attach,
                     cwd: pane.cwd.map(PathBuf::from),
@@ -1102,14 +1098,19 @@ impl Workspace {
         self.save_task = Some((at, task));
     }
 
-    /// Saves on this thread, for when the window closes or the app quits: before the sessions
-    /// end, since it is their jobs that get saved.
-    fn save_now(&mut self, cx: &mut Context<Self>) {
+    /// Saves on this thread the snapshot, on a background thread the writes: for when the
+    /// window closes or the app quits — before the sessions end, since it is their jobs that
+    /// get saved, and off the UI thread, since the writes are not the window's to wait for.
+    /// A caller that quits waits for the returned task (DESIGN.md §6.4).
+    fn save_now(&mut self, cx: &mut Context<Self>) -> Task<()> {
         self.save_task = None;
-        if let Some(snapshot) = self.snapshot(true, cx) {
+        let Some(snapshot) = self.snapshot(true, cx) else {
+            return Task::ready(());
+        };
+        cx.background_spawn(async move {
             snapshot.write();
             snapshot.store.settled();
-        }
+        })
     }
 
     /// What the next launch needs, taken now; `None` once the sessions have ended. Screens
@@ -2205,17 +2206,20 @@ impl Workspace {
     }
 
     /// Ends every session in the server; it gives programs a moment to exit (and save
-    /// history), then has the reaper SIGKILL stragglers. Blocks the UI for at most ~1 s, only
-    /// when the user asked for it.
-    fn stop_all(&mut self, cx: &mut Context<Self>) {
+    /// history), then has the reaper SIGKILL stragglers. The round trip takes up to ~1 s and
+    /// runs off the UI thread: the caller that quits waits for the returned task.
+    fn stop_all(&mut self, cx: &mut Context<Self>) -> Task<()> {
         for pane in self.all_panes() {
             pane.update(cx, |pane, _| pane.shutdown());
         }
-        if let Some(client) = &self.client
-            && let Err(err) = client.stop_all()
-        {
-            log::error!("stopping the jobs failed: {err}");
-        }
+        let Some(client) = self.client.clone() else {
+            return Task::ready(());
+        };
+        cx.background_spawn(async move {
+            if let Err(err) = client.stop_all() {
+                log::error!("stopping the jobs failed: {err}");
+            }
+        })
     }
 
     /// Asks how to leave if jobs are running: by default they keep running in the server and
@@ -2269,14 +2273,21 @@ impl Workspace {
         .detach();
     }
 
-    /// Saves what the next launch reopens, then lets go of the sessions or ends them.
-    fn depart(&mut self, leave: Leave, cx: &mut Context<Self>) {
+    /// Saves what the next launch reopens, then lets go of the sessions or ends them. The
+    /// returned task is the work that must land before the process goes away — the save's
+    /// writes and, for a stop, its round trip — so a caller that quits waits for it instead
+    /// of blocking the UI on either (DESIGN.md §6.4).
+    fn depart(&mut self, leave: Leave, cx: &mut Context<Self>) -> Task<()> {
         self.close_confirmed = true;
-        self.save_now(cx);
+        let write = self.save_now(cx);
         self.ended = true;
-        if leave == Leave::Stop {
-            self.stop_all(cx);
-        }
+        let stop = (leave == Leave::Stop).then(|| self.stop_all(cx));
+        cx.spawn(async move |_, _cx| {
+            write.await;
+            if let Some(stop) = stop {
+                stop.await;
+            }
+        })
     }
 
     fn should_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -2288,11 +2299,11 @@ impl Workspace {
             .iter()
             .any(|pane| pane.read(cx).busy_job().is_some());
         if !jobs_running {
-            self.depart(Leave::Detach, cx);
+            self.depart(Leave::Detach, cx).detach();
             return true;
         }
         self.leave("Close Kil?", window, cx, |this, leave, window, cx| {
-            this.depart(leave, cx);
+            this.depart(leave, cx).detach();
             window.remove_window();
         });
         false
@@ -2300,8 +2311,7 @@ impl Workspace {
 
     fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
         self.leave("Quit Kil?", window, cx, |this, leave, _, cx| {
-            this.depart(leave, cx);
-            cx.quit();
+            quit_when(this.depart(leave, cx), cx);
         });
     }
 
@@ -2313,8 +2323,7 @@ impl Workspace {
             window,
             cx,
             |this, _, cx| {
-                this.depart(Leave::Stop, cx);
-                cx.quit();
+                quit_when(this.depart(Leave::Stop, cx), cx);
             },
         );
     }
@@ -2342,8 +2351,7 @@ impl Workspace {
                     cx.notify();
                     return;
                 }
-                this.depart(Leave::Stop, cx);
-                cx.quit();
+                quit_when(this.depart(Leave::Stop, cx), cx);
             },
         );
     }
@@ -2454,13 +2462,15 @@ impl Workspace {
     ) {
         let mut changed = false;
         let mut total = 0;
+        // By id, so every tab meets its reading in one step, not a scan per tab.
+        let readings: HashMap<TabId, u64> = readings.iter().copied().collect();
         for tab in &mut self.tabs {
             // A tab opened since the probes were taken keeps what it had.
-            if let Some(&(_, sum)) = readings.iter().find(|(id, _)| *id == tab.id) {
+            if let Some(&sum) = readings.get(&tab.id) {
                 // The bytes change at every reading of any running program; what the row
                 // shows seldom does, and a redraw for nothing is what keeps an idle window
-                // awake.
-                changed |= shown_memory(sum) != shown_memory(tab.memory);
+                // awake. The figures are compared at their labels' rounding, never built.
+                changed |= shown_memory_key(sum) != shown_memory_key(tab.memory);
                 tab.memory = sum;
             }
             total += tab.memory;
@@ -2471,8 +2481,8 @@ impl Workspace {
             swap_used: system.swap_used,
             swap_total: system.swap_total,
         };
-        changed |= shown_memory(state.total) != shown_memory(self.memory.total)
-            || state.swap_line() != self.memory.swap_line();
+        changed |= shown_memory_key(state.total) != shown_memory_key(self.memory.total)
+            || state.swap_line_key() != self.memory.swap_line_key();
         self.memory = state;
         // Only redraw when a figure on screen changed: the window sleeps otherwise.
         if changed {
@@ -3332,6 +3342,17 @@ fn menu_item<T: Copy + 'static>(
         .child(label)
 }
 
+/// Quits once the departure's work has landed: the save's writes and, for a stop, its round
+/// trip must reach the server before the process goes, and neither may block the UI
+/// (DESIGN.md §6.4).
+fn quit_when(leaving: Task<()>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        leaving.await;
+        let _ = cx.update(|cx| cx.quit());
+    })
+    .detach();
+}
+
 /// Runs `Quit` in the terminal window, for when another window (Settings) has focus. With the
 /// terminal window in front, its own handler takes the action, and this does nothing.
 pub fn quit_app(cx: &mut App) {
@@ -3344,8 +3365,7 @@ pub fn quit_app(cx: &mut App) {
 /// on them (Restart to Update).
 pub fn detach_and_quit(cx: &mut App) {
     in_terminal_window(cx, |this, _, cx| {
-        this.depart(Leave::Detach, cx);
-        cx.quit();
+        quit_when(this.depart(Leave::Detach, cx), cx);
     });
 }
 
@@ -3951,7 +3971,14 @@ fn pin_mark(chrome: Chrome) -> Div {
 /// A memory figure as the sidebar shows it: its label, and whether it warns. `None` below
 /// [`SHOWN_MEMORY`], where the row stays quiet.
 fn shown_memory(bytes: u64) -> Option<(String, bool)> {
-    (bytes >= SHOWN_MEMORY).then(|| (byte_label(bytes), bytes >= HEAVY_MEMORY))
+    shown_memory_key(bytes).map(|(_, heavy)| (byte_label(bytes), heavy))
+}
+
+/// What [`shown_memory`] shows, as values rather than built strings: the label's rounding
+/// and whether it warns. Two figures with equal keys draw the same label, so the memory
+/// watch decides without rebuilding them (DESIGN.md §5.2).
+fn shown_memory_key(bytes: u64) -> Option<((u8, u64), bool)> {
+    (bytes >= SHOWN_MEMORY).then(|| (label_rounding(bytes), bytes >= HEAVY_MEMORY))
 }
 
 /// A tab's memory figure, in the row's title line.
@@ -4008,27 +4035,53 @@ fn tab_close(
         .child("×")
 }
 
-/// A byte count as a short label: "1.2 GB", "340 MB", "8 KB".
-fn byte_label(bytes: u64) -> String {
+/// What [`byte_label`] prints for a byte count, as its rounding rather than its string:
+/// the unit it names (0 = KB, 1 = MB, 2 = GB in tenths) and the count of those units. Two
+/// counts with the same rounding draw the same label.
+fn label_rounding(bytes: u64) -> (u8, u64) {
     const KB: u64 = 1024;
     const MB: u64 = 1024 * KB;
     const GB: u64 = 1024 * MB;
     if bytes >= GB {
-        let tenths = bytes.saturating_mul(10) / GB;
-        format!("{}.{} GB", tenths / 10, tenths % 10)
+        (2, bytes.saturating_mul(10) / GB)
     } else if bytes >= MB {
-        format!("{} MB", bytes / MB)
+        (1, bytes / MB)
     } else {
-        format!("{} KB", bytes / KB)
+        (0, bytes / KB)
+    }
+}
+
+/// A byte count as a short label: "1.2 GB", "340 MB", "8 KB".
+fn byte_label(bytes: u64) -> String {
+    let (unit, count) = label_rounding(bytes);
+    match unit {
+        2 => format!("{}.{} GB", count / 10, count % 10),
+        1 => format!("{count} MB"),
+        _ => format!("{count} KB"),
+    }
+}
+
+/// What [`ratio_label`] prints for a used/all pair, as its rounding rather than its
+/// string: tenths of GB while the total reaches a GB, else whole MB. Two pairs with the
+/// same rounding draw the same label.
+fn ratio_rounding(used: u64, total: u64) -> (bool, u64, u64) {
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * MB;
+    if total >= GB {
+        (
+            true,
+            used.saturating_mul(10) / GB,
+            total.saturating_mul(10) / GB,
+        )
+    } else {
+        (false, used / MB, total / MB)
     }
 }
 
 /// Two byte counts as "1.8/3.0 GB", the way a gauge reads.
 fn ratio_label(used: u64, total: u64) -> String {
-    const MB: u64 = 1024 * 1024;
-    const GB: u64 = 1024 * MB;
-    if total >= GB {
-        let (used, total) = (used.saturating_mul(10) / GB, total.saturating_mul(10) / GB);
+    let (gb, used, total) = ratio_rounding(used, total);
+    if gb {
         format!(
             "{}.{}/{}.{} GB",
             used / 10,
@@ -4037,7 +4090,7 @@ fn ratio_label(used: u64, total: u64) -> String {
             total % 10
         )
     } else {
-        format!("{}/{} MB", used / MB, total / MB)
+        format!("{used}/{total} MB")
     }
 }
 
@@ -6549,6 +6602,8 @@ mod tests {
         cx.dispatch_action(NewTab);
         assert!(cx.simulate_close());
         assert!(workspace.read_with(cx, |this, _| this.ended));
+        // The save's writes run off the UI thread (DESIGN.md §6.4).
+        cx.run_until_parked();
         let saved = saved_layout(&dir);
         assert_eq!((saved.tabs.len(), saved.active), (2, 1));
     }
@@ -6607,7 +6662,8 @@ mod tests {
         cx.run_until_parked();
         cx.dispatch_action(CloseTab);
         // What the app-quit hook that follows does.
-        workspace.update(cx, Workspace::save_now);
+        workspace.update(cx, |this, cx| this.save_now(cx).detach());
+        cx.run_until_parked();
         assert_eq!(Store::at(dir).load(), Ok(None));
     }
 
@@ -6734,7 +6790,7 @@ mod tests {
         // window would wipe the layout and screens the fill-in reopens.
         assert_eq!(tab_count(&workspace, cx), 0);
         workspace.read_with(cx, |this, _| assert!(this.client.is_none()));
-        workspace.update_in(cx, |this, _, cx| this.save_now(cx));
+        workspace.update_in(cx, |this, _, cx| this.save_now(cx).detach());
         cx.run_until_parked();
         assert!(!dir.join("session.toml").exists());
         let live = client.sessions();
