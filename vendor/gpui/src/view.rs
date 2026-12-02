@@ -7,7 +7,6 @@ use crate::{Empty, Window};
 use anyhow::Result;
 use collections::FxHashSet;
 use refineable::Refineable;
-use std::mem;
 use std::rc::Rc;
 use std::{any::TypeId, fmt, ops::Range};
 
@@ -222,7 +221,11 @@ impl Element for AnyView {
                         return (None, element_state);
                     }
 
-                    let refreshing = mem::replace(&mut window.refreshing, true);
+                    // Modified for Kil: no `refreshing` while a view rebuilds its own
+                    // element, so nested views keep their caches (`AnyView::cached`). They
+                    // are entity-backed and re-render when notified; a rebuild of one's
+                    // parent carries no new data for them. `Window::refresh()` still sets
+                    // the flag for a whole frame, and still rebuilds everything.
                     let prepaint_start = window.prepaint_index();
                     let (mut element, accessed_entities) = cx.detect_accessed_entities(|cx| {
                         let mut element = (self.render)(self, window, cx);
@@ -232,7 +235,6 @@ impl Element for AnyView {
                     });
 
                     let prepaint_end = window.prepaint_index();
-                    window.refreshing = refreshing;
 
                     (
                         Some(element),
@@ -273,9 +275,7 @@ impl Element for AnyView {
                         let paint_start = window.paint_index();
 
                         if let Some(element) = element {
-                            let refreshing = mem::replace(&mut window.refreshing, true);
                             element.paint(window, cx);
-                            window.refreshing = refreshing;
                         } else {
                             window.reuse_paint(element_state.paint_range.clone());
                         }

@@ -528,7 +528,11 @@ fn plan_row(cells_in_row: &[RenderCell], row: &mut RowPlan) {
         }
         // Blank cells paint nothing; keep them only for their underline or strikethrough.
         let blank = row.text[start..].chars().all(|ch| ch == ' ');
-        if blank && row.spans[span_start..].iter().all(|span| !span.style.decorated()) {
+        if blank
+            && row.spans[span_start..]
+                .iter()
+                .all(|span| !span.style.decorated())
+        {
             row.text.truncate(start);
             row.spans.truncate(span_start);
             continue;
@@ -910,7 +914,10 @@ mod tests {
         let row = plan(&cells);
         assert_eq!(row.runs.len(), 2, "the face change starts a run");
         assert_eq!(row.runs[0].col, 0);
-        assert_eq!((row.runs[1].col, row.runs[1].start, row.runs[1].len), (1, 1, 2));
+        assert_eq!(
+            (row.runs[1].col, row.runs[1].start, row.runs[1].len),
+            (1, 1, 2)
+        );
         assert_eq!(
             row.spans.len(),
             2,
@@ -932,14 +939,24 @@ mod tests {
         assert_eq!(row.runs.len(), 3);
         assert_eq!((row.runs[0].col, row.runs[0].wide), (0, false));
         assert_eq!((row.runs[1].col, row.runs[1].wide), (1, true));
-        assert_eq!((row.runs[1].start, row.runs[1].len), (1, 3), "广 is three bytes");
-        assert_eq!((row.runs[2].col, row.runs[2].start, row.runs[2].len), (3, 4, 1));
+        assert_eq!(
+            (row.runs[1].start, row.runs[1].len),
+            (1, 3),
+            "广 is three bytes"
+        );
+        assert_eq!(
+            (row.runs[2].col, row.runs[2].start, row.runs[2].len),
+            (3, 4, 1)
+        );
     }
 
     #[test]
     fn blank_cells_should_be_skipped_unless_decorated() {
         let fg = Rgba::hex(0xff_ff_ff);
-        let plain = plan(&[cell(' ', fg, CellFlags::default()), cell(' ', fg, CellFlags::default())]);
+        let plain = plan(&[
+            cell(' ', fg, CellFlags::default()),
+            cell(' ', fg, CellFlags::default()),
+        ]);
         assert!(plain.runs.is_empty(), "blank cells paint nothing");
         assert_eq!(plain.text, "");
         let underlined = plan(&[cell(' ', fg, CellFlags::UNDERLINE)]);

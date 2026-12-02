@@ -303,10 +303,10 @@ sheet lists the foreground process names. Idle shells close without asking.
   - The sidebar's width (A31), once its edge was dragged away from 220 px.
   - Each tab's split tree: axis, target ratio and focused pane. Closing panes are left out.
   - For each pane, a stable id, the shell's own cwd and the foreground job's command line. A login zsh reports the line as typed: kil starts it with `ZDOTDIR` at `~/Library/Caches/kil/zsh`, whose `.zshenv` (`kil-term/src/shell/zshenv`) puts the user's `ZDOTDIR` back, reads their `.zshenv`, and adds a `preexec` hook that writes the line to `jobs/<shell PID>` and a `precmd` hook that empties it. kil takes that line when the foreground leader is the shell's own child and the file is newer than the shell. This is needed because a program that sets its title (Node's `process.title`, e.g. `kimi`, which becomes `kimi-code '' ''`) overwrites its arguments, and macOS no longer shows other processes' environments. Otherwise, as in bash or fish, the arguments come from `KERN_PROCARGS2` for the foreground group's leader, verified like `foreground()` (§4.3), and are quoted into one command line. With arguments only the running job is captured: in `make && ./run` or `cat log | grep x`, it is the part that was running. A job owned by another user (`sudo`) can't be read, so only its cwd is saved.
-  - Each pane's screen, in `panes/<id>.ansi`: the primary screen's scrollback up to the cursor line, as text with SGR attributes. Wrapped lines stay joined, so they re-wrap at any width. While a full-screen program has the alternate screen, the primary screen can't change, so the last file stands (alacritty only exposes it by swapping screens, which resets the alternate one). Encoding 10,000 lines × 200 columns takes ~4.9 ms in release for colored text (1.4 ms for plain), under the terminal lock, off the UI thread; the per-cell path allocates nothing (it took 8.1 ms when every color went through `format!`).
+  - Each pane's screen, in `panes/<id>.ansi`: the primary screen's scrollback up to the cursor line, as text with SGR attributes. Wrapped lines stay joined, so they re-wrap at any width. While a full-screen program has the alternate screen, the primary screen can't change, so the last file stands (alacritty only exposes it by swapping screens, which resets the alternate one). Encoding 10,000 lines × 200 columns takes ~4.9 ms in release for colored text (1.4 ms for plain), off the UI thread; the lock is released and reacquired every 512 rows so the parser can run, and the per-cell path allocates nothing (it took 8.1 ms when every color went through `format!`).
 - **When.**
   - While kil runs, a change to the workspace (layout, title, cwd or job, window frame) schedules a save `SAVE_INTERVAL` (2 s) later, at most one at a time. Saves follow the workspace's own notifications, not its redraws: a cursor blink or a pane's output redraws the window, and when every redraw scheduled a save, an idle window with a blinking cursor rewrote `session.toml` every 2 s.
-  - New output schedules the screens it changed, at most every `SCREEN_INTERVAL` (30 s); a layout save in between leaves them for later. A saved screen is only needed when the session server is lost as well (a restart, or the server crashing), and encoding a long colored scrollback holds that pane's terminal for ~5 ms. So a lost server loses at most ~30 s of screen, a crash of kil alone loses nothing, and an idle kil never wakes for any of it.
+  - New output schedules the screens it changed, at most every `SCREEN_INTERVAL` (30 s); a layout save in between leaves them for later. A saved screen is only needed when the session server is lost as well (a restart, or the server crashing), and encoding a long colored scrollback used to hold that pane's terminal for ~5 ms; 512-row bands now bound each lock hold. So a lost server loses at most ~30 s of screen, a crash of kil alone loses nothing, and an idle kil never wakes for any of it.
   - A save writes only what changed: `session.toml` when its text differs from the last one written, and a screen when its bytes do (the store keeps a hash per pane).
   - The state is taken on the UI thread and written on a background thread. Saves are numbered, and an older one never overwrites a newer `session.toml`. Screens are rendered at write time from the live terminals, so a late write is never older.
   - `Quit`, the window's close button and GPUI's app-quit hook (a logout or restart terminates the app without our Quit flow) save synchronously, just before `shutdown_all`, while the jobs still run. `shutdown_all` marks the window ended, and nothing is saved after that.
@@ -349,7 +349,7 @@ high-water mark** and making it visible.
 - Each pane keeps one reusable `Frame { cells: Vec<RenderCell>, … }`, where `RenderCell` is a 16-byte `Copy` value (`char`, rgba fg, rgba bg, `u16` flags). Under the **fair** lock it is `clear()`ed and refilled, colors are resolved in the same pass, and the lock is released. The lock is held for about 50 µs on a 200×50 viewport. Shaping happens outside the lock.
 - After a resize, if `capacity > 2 × needed`, call `shrink_to(needed)` so a window that was briefly huge doesn't pin its peak memory.
 - Row text is built in one reused `String` per row and cached in the pane (`RowTexts`): each row's per-run text and its `SharedString` are kept, and an unchanged row hands `shape_line` the same shared copy — a refcount bump instead of a rebuilt string (GPUI's line cache is keyed on content, so one row's shaping serves every pane). *As built*, a dirty frame shapes the whole grid into buffers retained in the element's state (`Window::with_element_state`): the layout's background, line and overlay `Vec`s and one row's planned runs are cleared and refilled, not allocated per frame. Runs break only where the shaped font changes (§6.2), so a colored row is one `shape_line` call per face/width run whose colors and decorations are `TextRun` spans inside it. That supersedes the former per-row `(hash, ShapedLine)` cache lever: the span merge cut the shaping calls, and the row-text share removed the per-run allocation (see §6.4).
-- *As built:* the snapshot is skipped when the session is clean (`Session::is_dirty` also covers this side's scrolls, selections and resizes), so a cursor blink doesn't take the terminal lock. Colors are resolved through a 269-slot table built once per frame, not per cell.
+- *As built:* the snapshot is skipped when the session is clean (`Session::is_dirty` also covers this side's scrolls, selections and resizes), so a cursor blink doesn't take the terminal lock. Colors are resolved through a 269-slot table cached in `Frame`, not resolved per cell. The table carries a generation and is rebuilt only when the palette or the program's OSC 4/10/11 overrides differ; unchanged snapshots reuse it.
 
 ### 5.4 Lifetimes and leaks
 
@@ -377,12 +377,12 @@ high-water mark** and making it visible.
   2. Glyph runs. A run breaks where the shaped font face changes — wide/narrow, bold, italic — **and never spans a `WIDE_CHAR`**; colors and underline/strikeout split a run into `TextRun` spans instead, so one `shape_line` call paints a whole colored row run (GPUI merges decoration runs and paints each its color). Each run is placed at `col × cell_w`, so fallback CJK fonts can't drift the grid.
   3. Selection, cursor and IME preedit (underlined, at the cursor).
 - Each pane is wrapped in `AnyView::cached`, so output in one pane doesn't re-prepaint its siblings. Verify this in M4 by counting prepaints.
-- *As built:* the cursor is a cached view of its own (`TerminalCursor`), drawn over its pane's view as a sibling, so a blink redraws one quad instead of laying out and painting the grid (`a_cursor_blink_should_redraw_the_cursor_and_not_the_grid`). It follows the pane's notifications, since output, scrolling and resizes move it. The sidebar is a cached view too, following the workspace's own notifications: a pane's redraw marks every view above it dirty, and the sidebar used to be drawn by the workspace's render (`output_in_a_pane_should_not_redraw_the_sidebar`).
+- *As built:* the cursor is a cached view of its own (`TerminalCursor`), drawn over its pane's view as a sibling, so a blink redraws one quad instead of laying out and painting the grid (`a_cursor_blink_should_redraw_the_cursor_and_not_the_grid`). It follows the pane's notifications, since output, scrolling and resizes move it. Each sidebar row and group header is a cached view too. Workspace notifications compare their displayed inputs and notify only the rows that changed; output, hover and the selection-pill tween leave unchanged rows' layout and paint intact (`output_in_a_pane_should_not_redraw_the_sidebar`, `a_workspace_notify_without_row_input_changes_should_not_rebuild_rows`).
 
 ### 6.3 Resize policy
 
 - *As built:* while a tab's layout is animating, every pane in it keeps its current grid (`TerminalPane::frozen`). Content is clipped to the animated bounds, which reads as a curtain. When the animation settles, the grid resizes once. That gives one `TIOCSWINSZ` per layout change without computing target pixel sizes. A pane split off mid-animation is frozen too and takes no size until it settles: it grows in from nothing, and a shell started one row high and then grown had its blank screen in scrollback, pulled back above the prompt, which sat at the bottom.
-- While a divider is dragged, at most one resize is sent per frame, and only when rows or columns actually change.
+- While a divider is dragged, grid resizes are rate-limited to one per 33 ms (about 30 Hz), independent of the display's frame rate. Intermediate sizes coalesce to the latest request, and a trailing flush applies the final size on mouse-up or when the drag goes idle. Each applied size still causes exactly one `TIOCSWINSZ`; frozen layout animations keep the single-settled-resize behavior above.
 
 ### 6.4 Budgets and how to measure
 
@@ -427,7 +427,7 @@ Always measure with `--release`. Release profile: `opt-level=3`, `lto="thin"`, `
 - Tab groups (A30): a 28 px header with a fold mark (▸ folded, ▾ open), the name in 12 pt semibold, and, folded, the tab count and the most urgent status mark of its tabs. A group's rows sit 12 px in, with a 1 px rail under the fold mark. A row's slot is worked out from the list as a whole (`Workspace::drag_over`), on the layout the rows are folding toward, not where an animation has got to: a header and a row differ in height, so a row moves only once it would land under the pointer. Every reorder slides the rows and headers it moved from where they were (`rearrange`).
 - Split Right and Split Down buttons sit at the top right of the tab, over the terminal, at 45% opacity until hovered (A27); notices start below them.
 - Right-click on a row opens a menu: Pin Tab or Unpin Tab, Rename Tab…, Reset Name, Close Tab. A rename edits the title in place in a `TextField`. The user's name overrides the pane's title in the row, in the closing ghost and in the window title.
-- The selection highlight is a rounded 8 px pill that **slides** between rows.
+- The selection highlight is a rounded 8 px pill that **slides** between rows. Only the active row redraws as it slides; the other cached rows stay intact. Each row and header is its own cached view (`Workspace::row_cache`): it rebuilds only when what it draws changes — a new title, status, memory figure, hover or rename — so redrawing the window for a cursor blink or new output rebuilds no rows at all.
 
 **Panes:** 1 px dividers with a 6 px hit area. When a tab has more than one pane, the others are dimmed by a 50% near-black overlay. Their text drops to about half brightness, and their cursor is hollow while the focused one is solid. That is the focus cue. A lighter dim doesn't work: on the near-black background it moves the background by only ~2/255.
 
@@ -456,7 +456,7 @@ end state when 0. Nothing sets it yet; reading the system setting stays a non-go
 | Split | ratio 1.0→0.5 | 200 ms | `ease_out_quint` |
 | Panes changed | every other split's ratio →0.5 | 200 ms | `ease_out_quint` |
 | Pane closed | sibling ratio →1.0, then collapse node | 160 ms | `ease_in_out` |
-| Tab switch | content fade-in plus 6 px slide | 140 ms | `ease_out_quint` |
+| Tab switch | content opacity fade-in at settled bounds | 140 ms | `ease_out_quint` |
 | Focus change | inactive dim | 120 ms | linear |
 | Cursor blink | opacity | 100 ms fades, 530 ms period, paused while typing or when the window is inactive | `ease_in_out` |
 | Download bar | fill 0→1 between readings | 240 ms | `ease_out_quint` |
@@ -483,7 +483,9 @@ is unit-tested with `T = u32`.
 
 App-level commands (`open_settings`, `hide`, `hide_others`, `quit`) bind with no key context, so they work in the Settings window too. Global fallbacks in `main.rs` handle them there. For example, `quit` runs the terminal window's close confirmation.
 
-**Defaults**
+### 8.1 Defaults
+
+The New Tab footer formats its binding once per GPUI `KeymapVersion`; redraws and hover reuse that cached label until the bindings change.
 
 | Key | Command |
 |---|---|

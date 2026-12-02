@@ -3,7 +3,7 @@
 
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     io,
     ops::Range,
     path::PathBuf,
@@ -15,10 +15,10 @@ use futures::{StreamExt, channel::mpsc};
 use gpui::{
     Animation, AnimationExt, AnyElement, AnyView, AnyWindowHandle, App, ClickEvent, Context,
     CursorStyle, Div, DragMoveEvent, ElementId, Entity, EntityId, FocusHandle, Focusable,
-    FontWeight, Hsla, KeyContext, KeyDownEvent, KeybindingKeystroke, MouseButton, MouseDownEvent,
-    Pixels, Point, PromptLevel, ScrollHandle, SharedString, Stateful, StyleRefinement,
-    Subscription, Task, WeakEntity, Window, actions, anchored, deferred, div, prelude::*, px,
-    relative,
+    FontWeight, Hsla, KeyContext, KeyDownEvent, KeybindingKeystroke, KeymapVersion, MouseButton,
+    MouseDownEvent, Pixels, Point, PromptLevel, ScrollHandle, SharedString, Stateful,
+    StyleRefinement, Subscription, Task, WeakEntity, Window, actions, anchored, deferred, div,
+    prelude::*, px, relative,
 };
 use kil_term::{Client, MemoryProbe, TabDesc};
 
@@ -171,6 +171,8 @@ struct Tab {
     shift: Tween,
     /// How much of the row shows: 0 while its group is folded away, 1 otherwise.
     reveal: Tween,
+    /// The row growing in when it first appears (DESIGN.md §8.1).
+    born: Tween,
 }
 
 /// What the panes cost, and how the system is doing (DESIGN.md §5.2).
@@ -198,7 +200,7 @@ impl MemoryState {
 }
 
 /// What a sidebar row's status mark shows, most urgent first (and least in `Ord`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum TabStatus {
     /// A pane's program ended badly and its banner is up.
     Failed,
@@ -206,6 +208,7 @@ enum TabStatus {
     Running,
     /// A job ended while the tab was not in view.
     Done,
+    #[default]
     Idle,
 }
 
@@ -223,6 +226,11 @@ impl Tab {
             memory: 0,
             shift: Tween::settled(0.),
             reveal: Tween::settled(1.),
+            born: {
+                let mut born = Tween::settled(0.);
+                born.retarget(1., motion::ROW_IN, Ease::OutQuint, Instant::now());
+                born
+            },
         }
     }
 
@@ -337,6 +345,20 @@ struct RowPreview {
     width: f32,
 }
 
+impl RowPreview {
+    fn empty(chrome: Chrome) -> Self {
+        Self {
+            title: SharedString::default(),
+            cwd: SharedString::default(),
+            status: TabStatus::Idle,
+            pinned: false,
+            chrome,
+            grab_x: px(0.),
+            width: 0.,
+        }
+    }
+}
+
 impl Render for RowPreview {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let chrome = self.chrome;
@@ -394,6 +416,19 @@ struct GroupPreview {
     width: f32,
 }
 
+impl GroupPreview {
+    fn empty(chrome: Chrome) -> Self {
+        Self {
+            name: SharedString::default(),
+            count: 0,
+            status: TabStatus::Idle,
+            chrome,
+            grab_x: px(0.),
+            width: 0.,
+        }
+    }
+}
+
 impl Render for GroupPreview {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let chrome = self.chrome;
@@ -427,6 +462,194 @@ impl Render for GroupPreview {
 
 struct EmptyDrag;
 
+/// The pointer over a row: what part of it, for its hover styles. A cached row paints hover
+/// from its input, so crossings rebuild just the rows they touch.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct RowHover {
+    row: bool,
+    close: bool,
+}
+
+/// Everything a sidebar row draws from. The row's element lives behind its own view
+/// ([`RowHolder`]) and is rebuilt only when this changes.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent row facts (selection, drag, pin, hover), not states"
+)]
+#[derive(Clone, PartialEq)]
+struct RowInput {
+    chrome: Chrome,
+    title: SharedString,
+    cwd: SharedString,
+    status: TabStatus,
+    presence: Option<Presence>,
+    active: bool,
+    lifted: bool,
+    editing: Option<Entity<TextField>>,
+    pinned: bool,
+    group: Option<GroupId>,
+    memory: Option<(String, bool)>,
+    hovered: bool,
+    close_hovered: bool,
+    /// How much of the row shows: its group folding or unfolding, and its first grow-in.
+    reveal: f32,
+    /// The row growing in when it first appears (DESIGN.md §8.1).
+    born: f32,
+    /// Where the row sits from its slot, in pixels, while things reorder around it.
+    shift: f32,
+    /// The active row's selection pill offset, while it eases in or out.
+    pill: Option<f32>,
+}
+
+impl RowInput {
+    fn of(workspace: &Workspace, index: usize, cx: &App) -> Self {
+        let tab = &workspace.tabs[index];
+        let info = tab.focused.read(cx).info();
+        let now = Instant::now();
+        let hover = workspace
+            .row_cache
+            .hovered_rows
+            .get(&tab.id)
+            .copied()
+            .unwrap_or_default();
+        let active = index == workspace.active;
+        let lifted = cx.has_active_drag()
+            && workspace
+                .dragging
+                .is_some_and(|drag| drag.item == Item::Tab(tab.id));
+        Self {
+            chrome: Chrome::of(cx.global::<Theme>()),
+            title: tab.title(cx),
+            cwd: info.cwd.clone(),
+            status: tab.status(cx),
+            presence: Presence::of(tab, cx),
+            active,
+            lifted,
+            editing: workspace
+                .rename
+                .as_ref()
+                .filter(|rename| rename.item == Item::Tab(tab.id))
+                .map(|rename| rename.field.clone()),
+            pinned: tab.pinned,
+            group: tab.group,
+            memory: shown_memory(tab.memory),
+            hovered: hover.row,
+            close_hovered: hover.close,
+            reveal: tab.reveal.value(now).clamp(0., 1.),
+            born: tab.born.value(now).clamp(0., 1.),
+            shift: tab.shift.value(now),
+            pill: (active && !lifted).then(|| workspace.pill.value(now)),
+        }
+    }
+}
+
+/// A sidebar row behind its own view: gpui reuses its element across draws and the
+/// workspace rebuilds it only when its [`RowInput`] changes.
+struct RowHolder {
+    id: TabId,
+    data: RowInput,
+    workspace: WeakEntity<Workspace>,
+    /// How often its element was really rebuilt (tests).
+    #[cfg(test)]
+    rebuilds: Cell<usize>,
+}
+
+impl Render for RowHolder {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        self.rebuilds.set(self.rebuilds.get() + 1);
+        build_row(self.id, &self.data, &self.workspace)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct GroupSummary {
+    count: usize,
+    status: TabStatus,
+}
+
+/// Everything a group's header draws from, like [`RowInput`].
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent header facts (fold, drag, drop target, hover), not states"
+)]
+#[derive(Clone, PartialEq)]
+struct GroupInput {
+    chrome: Chrome,
+    name: SharedString,
+    collapsed: bool,
+    summary: GroupSummary,
+    editing: Option<Entity<TextField>>,
+    lifted: bool,
+    into: bool,
+    hovered: bool,
+    shift: f32,
+}
+
+impl GroupInput {
+    fn of(workspace: &Workspace, group: &Group, cx: &App) -> Self {
+        let dragging = workspace.dragging.filter(|_| cx.has_active_drag());
+        Self {
+            chrome: Chrome::of(cx.global::<Theme>()),
+            name: group.name.clone(),
+            collapsed: group.collapsed,
+            summary: workspace
+                .row_cache
+                .summaries
+                .get(&group.id)
+                .copied()
+                .unwrap_or_default(),
+            editing: workspace
+                .rename
+                .as_ref()
+                .filter(|rename| rename.item == Item::Group(group.id))
+                .map(|rename| rename.field.clone()),
+            lifted: dragging.is_some_and(|drag| drag.item == Item::Group(group.id)),
+            into: dragging.is_some_and(|drag| drag.into == Some(group.id)),
+            hovered: workspace
+                .row_cache
+                .hovered_groups
+                .get(&group.id)
+                .copied()
+                .unwrap_or(false),
+            shift: group.shift.value(Instant::now()),
+        }
+    }
+}
+
+/// A group header behind its own view, like [`RowHolder`].
+struct GroupHolder {
+    id: GroupId,
+    data: GroupInput,
+    workspace: WeakEntity<Workspace>,
+}
+
+impl Render for GroupHolder {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        build_group(self.id, &self.data, &self.workspace)
+    }
+}
+
+#[derive(Default)]
+struct NewTabKeys {
+    label: Option<SharedString>,
+    version: KeymapVersion,
+}
+
+/// The sidebar's cached row and header elements and the state they were built from: rows
+/// are reused across draws, rebuilt only when their [`RowInput`] changes.
+#[derive(Default)]
+struct RowCache {
+    rows: HashMap<TabId, Entity<RowHolder>>,
+    groups: HashMap<GroupId, Entity<GroupHolder>>,
+    summaries: HashMap<GroupId, GroupSummary>,
+    hovered_rows: HashMap<TabId, RowHover>,
+    hovered_groups: HashMap<GroupId, bool>,
+    new_tab_keys: NewTabKeys,
+    #[cfg(test)]
+    row_builds: Cell<usize>,
+}
+
 /// The sidebar, drawn as a view of its own: output in a pane or a cursor blink redraws the
 /// window, and this view is then reused instead of laying out and painting every row again.
 /// Everything it shows is the workspace's, which is notified when any of it changes.
@@ -458,7 +681,7 @@ impl Render for EmptyDrag {
 }
 
 /// Theme colors copied out so `cx` stays free for listeners while rendering.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Chrome {
     terminal_bg: Hsla,
     sidebar_bg: Hsla,
@@ -531,6 +754,10 @@ pub struct Workspace {
     /// Font size from the config file, for `font_reset`.
     base_font_size: f32,
     sidebar: Entity<Sidebar>,
+    row_cache: RowCache,
+    layout_revision: u64,
+    #[cfg(test)]
+    resting_layouts: Cell<usize>,
     /// Scroll state of the tab list, so the active row can be brought into view.
     tabs_scroll: ScrollHandle,
     /// The active row the list last scrolled to; `Cell` because the scroll is requested
@@ -622,6 +849,10 @@ impl Workspace {
             window_title: SharedString::default(),
             base_font_size: f32::from(cx.global::<Settings>().font_size),
             sidebar,
+            row_cache: RowCache::default(),
+            layout_revision: 0,
+            #[cfg(test)]
+            resting_layouts: Cell::new(0),
             tabs_scroll,
             scrolled_active: Cell::new(0),
             blink: None,
@@ -632,12 +863,7 @@ impl Workspace {
             _subscriptions: vec![activation, quitting, moved, changed],
         };
         if let Some(store) = store.clone() {
-            // From here on, a crash is not the reopened jobs' doing.
-            cx.spawn(async move |_, cx| {
-                cx.background_executor().timer(RESTORE_SETTLE).await;
-                store.settled();
-            })
-            .detach();
+            Self::settled(store, cx);
         }
         this.store = store;
         let mut live: HashSet<String> = match this.client.sessions() {
@@ -1055,6 +1281,7 @@ impl Workspace {
         let active = self.tabs.get(self.active).map(|tab| tab.id);
         change(self);
         self.prune_groups();
+        self.layout_revision += 1;
         if let Some(active) = active {
             self.active = self
                 .tabs
@@ -1254,6 +1481,8 @@ impl Workspace {
     /// The layout once the rows have folded in or out as they are about to: where a drag
     /// lands is worked out on this, so it doesn't depend on how far an animation got.
     fn resting_layout(&self) -> Vec<Placed> {
+        #[cfg(test)]
+        self.resting_layouts.set(self.resting_layouts.get() + 1);
         self.layout_by(
             |index, _| {
                 if self.is_shown(index) { ROW_HEIGHT } else { 0. }
@@ -1310,6 +1539,7 @@ impl Workspace {
             return;
         };
         let layout = self.resting_layout();
+        let revision = self.layout_revision;
         let Some(at) = layout.iter().position(|placed| placed.item == drag.item) else {
             return;
         };
@@ -1323,11 +1553,19 @@ impl Workspace {
                 None
             }
         };
-        let slot = self
-            .resting_layout()
-            .into_iter()
-            .find(|placed| placed.item == drag.item)
-            .map_or(0., |placed| placed.top);
+        // Most pointer moves stay over the same row: reuse the first layout unless the
+        // crossing actually rearranged the tabs.
+        let slot = if self.layout_revision == revision {
+            layout
+                .iter()
+                .find(|placed| placed.item == drag.item)
+                .map_or(0., |placed| placed.top)
+        } else {
+            self.resting_layout()
+                .into_iter()
+                .find(|placed| placed.item == drag.item)
+                .map_or(0., |placed| placed.top)
+        };
         if let Some(drag) = &mut self.dragging {
             drag.slot_top = list_top + px(slot);
             if drag.into != into {
@@ -1974,6 +2212,15 @@ impl Workspace {
         .detach();
     }
 
+    /// From here on, a crash is not the reopened jobs' doing.
+    fn settled(store: Store, cx: &mut Context<Self>) {
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(RESTORE_SETTLE).await;
+            store.settled();
+        })
+        .detach();
+    }
+
     /// Saves what the next launch reopens, then lets go of the sessions or ends them.
     fn depart(&mut self, leave: Leave, cx: &mut Context<Self>) {
         self.close_confirmed = true;
@@ -2383,6 +2630,160 @@ impl Workspace {
         }
     }
 
+    fn refresh_group_summaries(&mut self, cx: &App) {
+        self.row_cache.summaries.clear();
+        for tab in &self.tabs {
+            if let Some(group) = tab.group {
+                let summary = self.row_cache.summaries.entry(group).or_default();
+                summary.count += 1;
+                summary.status = summary.status.min(tab.status(cx));
+            }
+        }
+    }
+
+    /// Hands a row or header its new input outside a draw, so it rebuilds at once instead of
+    /// the frame later a render-discovered change gets ([`Self::cached_row`]'s deferred push).
+    fn push_row(&mut self, id: TabId, input: RowInput, cx: &mut Context<Self>) {
+        if let Some(holder) = self.row_cache.rows.get(&id) {
+            #[cfg(test)]
+            self.row_cache
+                .row_builds
+                .set(self.row_cache.row_builds.get() + 1);
+            holder.update(cx, |holder, cx| {
+                holder.data = input;
+                cx.notify();
+            });
+        }
+    }
+
+    fn push_group(&mut self, id: GroupId, input: GroupInput, cx: &mut Context<Self>) {
+        if let Some(holder) = self.row_cache.groups.get(&id) {
+            #[cfg(test)]
+            self.row_cache
+                .row_builds
+                .set(self.row_cache.row_builds.get() + 1);
+            holder.update(cx, |holder, cx| {
+                holder.data = input;
+                cx.notify();
+            });
+        }
+    }
+
+    /// Tracks the pointer over a row for its hover styles ([`RowHover`]).
+    fn set_row_hover(&mut self, id: TabId, close: bool, on: bool, cx: &mut Context<Self>) {
+        let hover = self.row_cache.hovered_rows.entry(id).or_default();
+        let field = if close {
+            &mut hover.close
+        } else {
+            &mut hover.row
+        };
+        if *field == on {
+            return;
+        }
+        *field = on;
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        let input = RowInput::of(self, index, cx);
+        self.push_row(id, input, cx);
+    }
+
+    fn set_group_hover(&mut self, id: GroupId, on: bool, cx: &mut Context<Self>) {
+        if self.row_cache.hovered_groups.insert(id, on) == Some(on) {
+            return;
+        }
+        let Some(group) = self.group(id) else {
+            return;
+        };
+        let input = GroupInput::of(self, group, cx);
+        self.push_group(id, input, cx);
+    }
+
+    fn cached_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let input = RowInput::of(self, index, cx);
+        let id = self.tabs[index].id;
+        let weak = cx.entity().downgrade();
+        let holder = match self.row_cache.rows.entry(id) {
+            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Vacant(entry) => {
+                #[cfg(test)]
+                self.row_cache
+                    .row_builds
+                    .set(self.row_cache.row_builds.get() + 1);
+                let holder = cx.new(|_| RowHolder {
+                    id,
+                    data: input.clone(),
+                    workspace: weak,
+                    #[cfg(test)]
+                    rebuilds: Cell::new(0),
+                });
+                entry.insert(holder.clone());
+                holder
+            }
+        };
+        if holder.read(cx).data != input {
+            #[cfg(test)]
+            self.row_cache
+                .row_builds
+                .set(self.row_cache.row_builds.get() + 1);
+            let style = row_box(&input);
+            holder.update(cx, |holder, _| holder.data = input);
+            let push = holder.clone();
+            cx.defer(move |cx| {
+                push.update(cx, |_, cx| cx.notify());
+            });
+            return AnyView::from(holder).cached(style).into_any_element();
+        }
+        let style = row_box(&input);
+        AnyView::from(holder).cached(style).into_any_element()
+    }
+
+    fn cached_group(&mut self, id: GroupId, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let group = self.group(id)?;
+        let input = GroupInput::of(self, group, cx);
+        let weak = cx.entity().downgrade();
+        let holder = match self.row_cache.groups.entry(id) {
+            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Vacant(entry) => {
+                #[cfg(test)]
+                self.row_cache
+                    .row_builds
+                    .set(self.row_cache.row_builds.get() + 1);
+                let holder = cx.new(|_| GroupHolder {
+                    id,
+                    data: input.clone(),
+                    workspace: weak,
+                });
+                entry.insert(holder.clone());
+                holder
+            }
+        };
+        if holder.read(cx).data != input {
+            #[cfg(test)]
+            self.row_cache
+                .row_builds
+                .set(self.row_cache.row_builds.get() + 1);
+            let style = group_box(&input);
+            holder.update(cx, |holder, _| holder.data = input);
+            let push = holder.clone();
+            cx.defer(move |cx| {
+                push.update(cx, |_, cx| cx.notify());
+            });
+            return Some(AnyView::from(holder).cached(style).into_any_element());
+        }
+        let style = group_box(&input);
+        Some(AnyView::from(holder).cached(style).into_any_element())
+    }
+
+    fn cached_new_tab_keys(&mut self, window: &Window, cx: &App) -> Option<SharedString> {
+        let version = cx.key_bindings().borrow().version();
+        if version != self.row_cache.new_tab_keys.version {
+            self.row_cache.new_tab_keys.label = new_tab_keys(window).map(SharedString::from);
+            self.row_cache.new_tab_keys.version = version;
+        }
+        self.row_cache.new_tab_keys.label.clone()
+    }
+
     /// What [`Sidebar`] draws.
     fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
@@ -2401,6 +2802,7 @@ impl Workspace {
             window.request_animation_frame();
         }
         let chrome = Chrome::of(cx.global::<Theme>());
+        self.refresh_group_summaries(cx);
         // The active row stays in view: with 15+ tabs, ⌘1-9 selects below the fold.
         // Minimal reveal in this frame; unknown layout stays pending for the next.
         if self.scrolled_active.get() != self.active && !self.tabs.is_empty() {
@@ -2414,18 +2816,20 @@ impl Workspace {
             .map(|ghost| render_ghost(ghost, chrome, cx))
             .collect();
         let mut run = None;
-        for (index, tab) in self.tabs.iter().enumerate() {
-            if tab.group != run {
-                run = tab.group;
-                if let Some(group) = run.and_then(|id| self.group(id)) {
-                    rows.push(self.render_group(group, now, chrome, cx));
+        for index in 0..self.tabs.len() {
+            let id = self.tabs[index].id;
+            let group_id = self.tabs[index].group;
+            if group_id != run {
+                run = group_id;
+                if let Some(group) = run.and_then(|id| self.cached_group(id, cx)) {
+                    rows.push(group);
                 }
             }
-            rows.push(self.render_row(index, tab, now, chrome, cx));
+            rows.push(self.cached_row(index, cx));
             rows.extend(
                 self.ghosts
                     .iter()
-                    .filter(|ghost| ghost.after == Some(tab.id))
+                    .filter(|ghost| ghost.after == Some(id))
                     .map(|ghost| render_ghost(ghost, chrome, cx)),
             );
         }
@@ -2479,225 +2883,247 @@ impl Workspace {
                     .children(rows),
             )
             .child(memory_footer(self.memory, chrome))
-            .child(new_tab_button(new_tab_keys(window), chrome, cx))
+            .child(new_tab_button(
+                self.cached_new_tab_keys(window, cx),
+                chrome,
+                cx,
+            ))
     }
+}
 
-    fn render_row(
-        &self,
-        index: usize,
-        tab: &Tab,
-        now: Instant,
-        chrome: Chrome,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let id = tab.id;
-        let info = tab.focused.read(cx).info().clone();
-        let title = tab.title(cx);
-        let editing = self
-            .rename
-            .as_ref()
-            .filter(|rename| rename.item == Item::Tab(id))
-            .map(|rename| rename.field.clone());
-        let status = tab.status(cx);
-        let presence = Presence::of(tab, cx);
-        let active = index == self.active;
-        let lifted =
-            cx.has_active_drag() && self.dragging.is_some_and(|drag| drag.item == Item::Tab(id));
-        let preview = RowPreview {
-            title: title.clone(),
-            cwd: info.cwd.clone(),
-            status,
-            pinned: tab.pinned,
-            chrome,
-            grab_x: px(0.),
-            width: self.sidebar_width - 2. * ROWS_INSET,
-        };
-        let pill = (active && !lifted).then(|| selection_pill(self.pill.value(now), chrome));
-        // What shows of the row while its group folds or unfolds.
-        let reveal = tab.reveal.value(now).clamp(0., 1.);
-        let row = div()
-            .id(ElementId::NamedInteger("tab".into(), id.0))
-            .group("tab-row");
-        // Not while renaming: a drag in the field selects its text.
-        let row = draggable(row, id, editing.is_none().then_some(preview), cx)
-            .relative()
-            .top(px(tab.shift.value(now)))
-            .flex_none()
-            .h(px(ROW_HEIGHT * reveal))
-            .when(reveal < 1., |row| row.overflow_hidden().opacity(reveal))
-            .when(tab.group.is_some(), |row| {
-                row.ml(px(GROUP_INDENT)).child(group_rail(chrome))
-            })
-            .rounded_lg();
-        if lifted {
-            return row.child(open_slot(chrome)).into_any_element();
-        }
-        let row = row
-            .px_3()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .rounded_lg()
-            .cursor_pointer()
-            .when(!active, |row| row.hover(|style| style.bg(chrome.hover)))
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                // Clicks inside the title being edited belong to the field.
-                if this
-                    .rename
-                    .as_ref()
-                    .is_some_and(|rename| rename.item == Item::Tab(id))
-                {
-                    return;
-                }
-                if event.click_count() == 2 {
-                    this.start_rename(Item::Tab(id), window, cx);
-                } else {
-                    this.activate_id(id, window, cx);
-                }
-            }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.open_menu(Item::Tab(id), event.position, window, cx);
-                }),
-            )
-            .children(pill)
-            .when_some(presence, |row, presence| {
-                row.child(presence_ring(presence, chrome))
-            })
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap(px(TITLE_INSET - STATUS_SLOT))
-                    .child(status_mark(status, chrome))
-                    .child(row_title(title, editing, active, chrome))
-                    .when(tab.pinned, |row| row.child(pin_mark(chrome)))
-                    .when_some(shown_memory(tab.memory), |row, shown| {
-                        row.child(memory_label(shown, chrome))
-                    })
-                    .when_some(presence, |row, presence| {
-                        row.child(presence_badge(presence, chrome))
-                    })
-                    .child(tab_close(id, chrome, cx)),
-            )
-            .child(row_cwd(info.cwd, chrome).relative());
-        animate_row_in(row, id, reveal)
+/// A sidebar row's element. It reads nothing live: everything it draws comes from `row`, so
+/// a cached [`RowHolder`] rebuilds it in isolation, and only when the row's input changes.
+fn build_row(id: TabId, row: &RowInput, workspace: &WeakEntity<Workspace>) -> AnyElement {
+    let chrome = row.chrome;
+    let pill = row.pill.map(|offset| selection_pill(offset, chrome));
+    let element = div()
+        .id(ElementId::NamedInteger("tab".into(), id.0))
+        .group("tab-row")
+        .size_full()
+        .rounded_lg()
+        .opacity(row.reveal * row.born)
+        .when(row.reveal < 1. || row.born < 1., |row| {
+            row.overflow_hidden()
+        })
+        .when(row.group.is_some(), |row| row.child(group_rail(chrome)));
+    // Not while renaming: a drag in the field selects its text.
+    let element = draggable(element, id, row.editing.is_none(), workspace);
+    if row.lifted {
+        return element.child(open_slot(chrome)).into_any_element();
     }
-
-    /// A group's header: click folds or unfolds it, a double-click names it, and a drag
-    /// moves the whole group. Folded, it shows how many tabs it holds and their most
-    /// urgent mark.
-    fn render_group(
-        &self,
-        group: &Group,
-        now: Instant,
-        chrome: Chrome,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let id = group.id;
-        let editing = self
-            .rename
-            .as_ref()
-            .filter(|rename| rename.item == Item::Group(id))
-            .map(|rename| rename.field.clone());
-        let dragging = self.dragging.filter(|_| cx.has_active_drag());
-        let lifted = dragging.is_some_and(|drag| drag.item == Item::Group(id));
-        let into = dragging.is_some_and(|drag| drag.into == Some(id));
-        let (count, status) = self
-            .tabs
-            .iter()
-            .filter(|tab| tab.group == Some(id))
-            .fold((0, TabStatus::Idle), |(count, status), tab| {
-                (count + 1, status.min(tab.status(cx)))
-            });
-        let header = div()
-            .id(ElementId::NamedInteger("group".into(), id.0))
-            .debug_selector(move || format!("group-{}", id.0))
-            .relative()
-            .top(px(group.shift.value(now)))
-            .flex_none()
-            .h(px(GROUP_HEIGHT))
-            .rounded_lg();
-        if lifted {
-            return header.child(open_slot(chrome)).into_any_element();
-        }
-        let preview = GroupPreview {
-            name: group.name.clone(),
-            count,
-            status,
-            chrome,
-            grab_x: px(0.),
-            width: self.sidebar_width - 2. * ROWS_INSET,
-        };
-        let workspace = cx.entity().downgrade();
-        header
-            .when(editing.is_none(), |header| {
-                header.on_drag(GroupDrag, move |_, grab, _, cx| {
-                    let _ = workspace.update(cx, |this, cx| {
-                        this.dragging = Some(RowDrag {
-                            item: Item::Group(id),
-                            grab,
-                            slot_top: px(0.),
-                            into: None,
-                        });
-                        cx.notify();
-                    });
-                    let preview = GroupPreview {
-                        grab_x: grab.x,
-                        ..preview.clone()
-                    };
-                    cx.new(|_| preview)
+    element
+        .px_3()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .cursor_pointer()
+        .when(row.hovered && !row.active, |row| row.bg(chrome.hover))
+        .on_hover({
+            let workspace = workspace.clone();
+            move |hovered: &bool, _, cx| {
+                workspace
+                    .update(cx, |this, cx| this.set_row_hover(id, false, *hovered, cx))
+                    .ok();
+            }
+        })
+        .on_click({
+            let workspace = workspace.clone();
+            move |event: &ClickEvent, window, cx| {
+                workspace
+                    .update(cx, |this, cx| {
+                        cx.stop_propagation();
+                        // Clicks inside the title being edited belong to the field.
+                        if this
+                            .rename
+                            .as_ref()
+                            .is_some_and(|rename| rename.item == Item::Tab(id))
+                        {
+                            return;
+                        }
+                        if event.click_count() == 2 {
+                            this.start_rename(Item::Tab(id), window, cx);
+                        } else {
+                            this.activate_id(id, window, cx);
+                        }
+                    })
+                    .ok();
+            }
+        })
+        .on_mouse_down(MouseButton::Right, {
+            let workspace = workspace.clone();
+            move |event: &MouseDownEvent, window, cx| {
+                workspace
+                    .update(cx, |this, cx| {
+                        cx.stop_propagation();
+                        this.open_menu(Item::Tab(id), event.position, window, cx);
+                    })
+                    .ok();
+            }
+        })
+        .children(pill)
+        .when_some(row.presence, |row, presence| {
+            row.child(presence_ring(presence, chrome))
+        })
+        .child(
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(TITLE_INSET - STATUS_SLOT))
+                .child(status_mark(row.status, chrome))
+                .child(row_title(
+                    row.title.clone(),
+                    row.editing.clone(),
+                    row.active,
+                    chrome,
+                ))
+                .when(row.pinned, |row| row.child(pin_mark(chrome)))
+                .when_some(row.memory.clone(), |row, shown| {
+                    row.child(memory_label(shown, chrome))
                 })
-            })
-            .cursor_pointer()
-            .hover(|style| style.bg(chrome.hover))
-            // A dragged tab over it goes in when let go.
-            .when(into, |header| {
-                header
-                    .bg(chrome.hover)
-                    .border_1()
-                    .border_color(chrome.accent)
-            })
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                if this
-                    .rename
-                    .as_ref()
-                    .is_some_and(|rename| rename.item == Item::Group(id))
-                {
-                    return;
-                }
-                match event.click_count() {
-                    1 => this.toggle_group(id, cx),
-                    // The first click folded it; put that back, and name it.
-                    2 => {
-                        this.toggle_group(id, cx);
-                        this.start_rename(Item::Group(id), window, cx);
-                    }
-                    _ => {}
-                }
-            }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.open_menu(Item::Group(id), event.position, window, cx);
-                }),
-            )
-            .child(
-                group_line(group.collapsed, chrome)
-                    .size_full()
-                    .child(group_name(group.name.clone(), editing, chrome))
-                    .when(group.collapsed, |line| {
-                        line.child(group_summary(count, status, chrome))
-                    }),
-            )
-            .into_any_element()
+                .when_some(row.presence, |row, presence| {
+                    row.child(presence_badge(presence, chrome))
+                })
+                .child(tab_close(
+                    id,
+                    chrome,
+                    row.hovered || row.close_hovered,
+                    row.close_hovered,
+                    workspace,
+                )),
+        )
+        .child(row_cwd(row.cwd.clone(), chrome).relative())
+        .into_any_element()
+}
+
+/// A group's header: click folds or unfolds it, a double-click names it, and a drag moves
+/// the whole group. Folded, it shows how many tabs it holds and their most urgent mark.
+/// Like [`build_row`], it draws only from `group` and the workspace messages it sends.
+fn build_group(id: GroupId, group: &GroupInput, workspace: &WeakEntity<Workspace>) -> AnyElement {
+    let chrome = group.chrome;
+    let header = div()
+        .id(ElementId::NamedInteger("group".into(), id.0))
+        .debug_selector(move || format!("group-{}", id.0))
+        .size_full()
+        .rounded_lg();
+    if group.lifted {
+        return header.child(open_slot(chrome)).into_any_element();
     }
+    header
+        .when(group.editing.is_none(), |header| {
+            let workspace = workspace.clone();
+            header.on_drag(GroupDrag, move |_, grab, _, cx| {
+                let _ = workspace.update(cx, |this, cx| {
+                    this.dragging = Some(RowDrag {
+                        item: Item::Group(id),
+                        grab,
+                        slot_top: px(0.),
+                        into: None,
+                    });
+                    cx.notify();
+                });
+                let preview = workspace
+                    .update(cx, |this, cx| group_preview(this, id, grab.x, cx))
+                    .unwrap_or_else(|_| GroupPreview::empty(Chrome::of(cx.global::<Theme>())));
+                cx.new(|_| preview)
+            })
+        })
+        .cursor_pointer()
+        .when(group.hovered, |header| header.bg(chrome.hover))
+        // A dragged tab over it goes in when let go.
+        .when(group.into, |header| {
+            header
+                .bg(chrome.hover)
+                .border_1()
+                .border_color(chrome.accent)
+        })
+        .on_hover({
+            let workspace = workspace.clone();
+            move |hovered: &bool, _, cx| {
+                workspace
+                    .update(cx, |this, cx| this.set_group_hover(id, *hovered, cx))
+                    .ok();
+            }
+        })
+        .on_click({
+            let workspace = workspace.clone();
+            move |event: &ClickEvent, window, cx| {
+                workspace
+                    .update(cx, |this, cx| {
+                        cx.stop_propagation();
+                        if this
+                            .rename
+                            .as_ref()
+                            .is_some_and(|rename| rename.item == Item::Group(id))
+                        {
+                            return;
+                        }
+                        match event.click_count() {
+                            1 => this.toggle_group(id, cx),
+                            // The first click folded it; put that back, and name it.
+                            2 => {
+                                this.toggle_group(id, cx);
+                                this.start_rename(Item::Group(id), window, cx);
+                            }
+                            _ => {}
+                        }
+                    })
+                    .ok();
+            }
+        })
+        .on_mouse_down(MouseButton::Right, {
+            let workspace = workspace.clone();
+            move |event: &MouseDownEvent, window, cx| {
+                workspace
+                    .update(cx, |this, cx| {
+                        cx.stop_propagation();
+                        this.open_menu(Item::Group(id), event.position, window, cx);
+                    })
+                    .ok();
+            }
+        })
+        .child(
+            group_line(group.collapsed, chrome)
+                .size_full()
+                .child(group_name(
+                    group.name.clone(),
+                    group.editing.clone(),
+                    chrome,
+                ))
+                .when(group.collapsed, |line| {
+                    line.child(group_summary(
+                        group.summary.count,
+                        group.summary.status,
+                        chrome,
+                    ))
+                }),
+        )
+        .into_any_element()
+}
+
+/// The slot a row takes in the list: where and how large, so its cached element can be laid
+/// out inside this box and slide ([`RowInput::shift`]) and grow in ([`RowInput::reveal`])
+/// without touching the row's own code.
+fn row_box(input: &RowInput) -> StyleRefinement {
+    StyleRefinement::default()
+        .flex_none()
+        .ml(px(if input.group.is_some() {
+            GROUP_INDENT
+        } else {
+            0.
+        }))
+        .relative()
+        .top(px(input.shift))
+        .h(px(ROW_HEIGHT * input.reveal * input.born))
+}
+
+/// The slot a group's header takes, like [`row_box`].
+fn group_box(input: &GroupInput) -> StyleRefinement {
+    StyleRefinement::default()
+        .flex_none()
+        .relative()
+        .top(px(input.shift))
+        .h(px(GROUP_HEIGHT))
 }
 
 impl Workspace {
@@ -3272,30 +3698,66 @@ fn split_id_bits(tab: TabId, split: SplitId) -> u64 {
     (tab.0 << 32) ^ split.bits()
 }
 
-/// Lets `row` be dragged when it has a `preview`, the row lifted. Where it goes is the
-/// tab list's to work out ([`Workspace::drag_over`]).
+fn row_preview(workspace: &Workspace, id: TabId, grab_x: Pixels, cx: &App) -> RowPreview {
+    let chrome = Chrome::of(cx.global::<Theme>());
+    let Some(tab) = workspace.tabs.iter().find(|tab| tab.id == id) else {
+        return RowPreview::empty(chrome);
+    };
+    RowPreview {
+        title: tab.title(cx),
+        cwd: tab.focused.read(cx).info().cwd.clone(),
+        status: tab.status(cx),
+        pinned: tab.pinned,
+        chrome,
+        grab_x,
+        width: workspace.sidebar_width - 2. * ROWS_INSET,
+    }
+}
+
+fn group_preview(workspace: &Workspace, id: GroupId, grab_x: Pixels, cx: &App) -> GroupPreview {
+    let chrome = Chrome::of(cx.global::<Theme>());
+    let Some(group) = workspace.group(id) else {
+        return GroupPreview::empty(chrome);
+    };
+    let summary = workspace
+        .row_cache
+        .summaries
+        .get(&id)
+        .copied()
+        .unwrap_or_default();
+    GroupPreview {
+        name: group.name.clone(),
+        count: summary.count,
+        status: summary.status,
+        chrome,
+        grab_x,
+        width: workspace.sidebar_width - 2. * ROWS_INSET,
+    }
+}
+
+/// Lets `row` be dragged unless it is being renamed. Its preview is taken only when the drag
+/// starts; where it goes is the tab list's to work out ([`Workspace::drag_over`]).
 fn draggable(
     row: Stateful<Div>,
     id: TabId,
-    preview: Option<RowPreview>,
-    cx: &mut Context<Workspace>,
+    enabled: bool,
+    workspace: &WeakEntity<Workspace>,
 ) -> Stateful<Div> {
-    let workspace = cx.entity().downgrade();
-    row.when_some(preview, |row, preview| {
+    let workspace = workspace.clone();
+    row.when(enabled, |row| {
         row.on_drag(TabDrag, move |_, grab, _, cx| {
-            let _ = workspace.update(cx, |this, cx| {
-                this.dragging = Some(RowDrag {
-                    item: Item::Tab(id),
-                    grab,
-                    slot_top: px(0.),
-                    into: None,
-                });
-                cx.notify();
-            });
-            let preview = RowPreview {
-                grab_x: grab.x,
-                ..preview.clone()
-            };
+            let preview = workspace
+                .update(cx, |this, cx| {
+                    this.dragging = Some(RowDrag {
+                        item: Item::Tab(id),
+                        grab,
+                        slot_top: px(0.),
+                        into: None,
+                    });
+                    cx.notify();
+                    row_preview(this, id, grab.x, cx)
+                })
+                .unwrap_or_else(|_| RowPreview::empty(Chrome::of(cx.global::<Theme>())));
             cx.new(|_| preview)
         })
     })
@@ -3450,8 +3912,15 @@ fn memory_label((label, heavy): (String, bool), chrome: Chrome) -> Div {
         .child(label)
 }
 
-/// The × of a tab row, shown while the pointer is over it.
-fn tab_close(id: TabId, chrome: Chrome, cx: &mut Context<Workspace>) -> Stateful<Div> {
+/// The × of a tab row, shown while the pointer is over its row. `hovered` is the pointer
+/// over the × itself, for its own hover style.
+fn tab_close(
+    id: TabId,
+    chrome: Chrome,
+    show: bool,
+    hovered: bool,
+    workspace: &WeakEntity<Workspace>,
+) -> Stateful<Div> {
     div()
         .id(ElementId::NamedInteger("tab-close".into(), id.0))
         .flex_none()
@@ -3462,13 +3931,29 @@ fn tab_close(id: TabId, chrome: Chrome, cx: &mut Context<Workspace>) -> Stateful
         .rounded_md()
         .text_size(px(13.))
         .text_color(chrome.muted)
-        .opacity(0.)
-        .group_hover("tab-row", |style| style.opacity(1.))
-        .hover(|style| style.bg(chrome.hover).text_color(chrome.text))
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            cx.stop_propagation();
-            this.close_tab_id(id, window, cx);
-        }))
+        .opacity(if show { 1. } else { 0. })
+        .when(hovered, |close| {
+            close.bg(chrome.hover).text_color(chrome.text)
+        })
+        .on_hover({
+            let workspace = workspace.clone();
+            move |hovered: &bool, _, cx| {
+                workspace
+                    .update(cx, |this, cx| this.set_row_hover(id, true, *hovered, cx))
+                    .ok();
+            }
+        })
+        .on_click({
+            let workspace = workspace.clone();
+            move |_: &ClickEvent, window, cx| {
+                workspace
+                    .update(cx, |this, cx| {
+                        cx.stop_propagation();
+                        this.close_tab_id(id, window, cx);
+                    })
+                    .ok();
+            }
+        })
         .child("×")
 }
 
@@ -3550,7 +4035,7 @@ fn new_tab_keys(window: &Window) -> Option<String> {
 /// with the titles above it, so it reads as the row that would come next; the keys that do
 /// the same show at the right while the pointer is over it, the way the rows' × does.
 fn new_tab_button(
-    keys: Option<String>,
+    keys: Option<SharedString>,
     chrome: Chrome,
     cx: &mut Context<Workspace>,
 ) -> Stateful<Div> {
@@ -3745,28 +4230,13 @@ fn row_cwd(cwd: SharedString, chrome: Chrome) -> Div {
         .child(cwd)
 }
 
-/// A new row, grown in unless motion is off (then at full height at once), to the part of
-/// it that shows (`reveal`) while its group folds or unfolds.
-fn animate_row_in(row: Stateful<Div>, id: TabId, reveal: f32) -> AnyElement {
-    if Motion::enabled() {
-        row.with_animation(
-            ElementId::NamedInteger("tab-in".into(), id.0),
-            Animation::new(motion::ROW_IN).with_easing(|t| Ease::OutQuint.apply(t)),
-            move |row, t| row.h(px(ROW_HEIGHT * t * reveal)).opacity(t * reveal),
-        )
-        .into_any_element()
-    } else {
-        row.into_any_element()
-    }
-}
-
 /// The active tab's content, faded in unless motion is off.
 fn animate_tab_show(base: Div, id: TabId) -> AnyElement {
     if Motion::enabled() {
         base.with_animation(
             ElementId::NamedInteger("tab-show".into(), id.0),
             Animation::new(motion::TAB_SWITCH).with_easing(|t| Ease::OutQuint.apply(t)),
-            |el, t| el.opacity(t).top(px(6. * (1. - t))),
+            Styled::opacity,
         )
         .into_any_element()
     } else {
@@ -5668,6 +6138,158 @@ mod tests {
         // The workspace's own changes are the sidebar's.
         workspace.update(cx, |_, cx| cx.notify());
         assert_eq!(renders(cx), before + 1);
+    }
+
+    /// The middle of the numbered row in the tab list.
+    fn row_at(index: usize) -> Point<Pixels> {
+        ROW + point(
+            px(0.),
+            px(ROW_HEIGHT * f32::from(u16::try_from(index).expect("small test row"))),
+        )
+    }
+
+    /// Rows grow in over `ROW_IN` of wall time; let it pass and draw everything once, so
+    /// what follows counts only its own rebuilds.
+    fn settle_rows(cx: &mut VisualTestContext) {
+        std::thread::sleep(motion::ROW_IN + Duration::from_millis(20));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_workspace_notify_without_row_input_changes_should_not_rebuild_rows(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, cx) = workspace(cx);
+        for _ in 0..2 {
+            cx.dispatch_action(NewTab);
+        }
+        settle_rows(cx);
+        assert_eq!(tab_count(&workspace, cx), 3);
+        let builds = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |this, _| this.row_cache.row_builds.get())
+        };
+        let before = builds(cx);
+        // What new output in a pane does: the workspace notifies, no row's facts change.
+        workspace.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(builds(cx), before);
+    }
+
+    #[gpui::test]
+    fn hovering_across_rows_should_not_rebuild_the_sidebar(cx: &mut TestAppContext) {
+        let (workspace, cx) = workspace(cx);
+        for _ in 0..29 {
+            cx.dispatch_action(NewTab);
+        }
+        settle_rows(cx);
+        assert_eq!(tab_count(&workspace, cx), 30);
+        let builds = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |this, _| this.row_cache.row_builds.get())
+        };
+        let before = builds(cx);
+        // Three crossings: only the rows the pointer enters and leaves rebuild, not the
+        // other twenty-seven.
+        for index in [0, 2, 5] {
+            cx.simulate_event(gpui::MouseMoveEvent {
+                position: row_at(index),
+                pressed_button: None,
+                modifiers: Modifiers::none(),
+            });
+            cx.run_until_parked();
+        }
+        let rebuilt = builds(cx) - before;
+        assert!(
+            (3..=6).contains(&rebuilt),
+            "{rebuilt} row rebuilds for three hover crossings"
+        );
+    }
+
+    #[gpui::test]
+    fn the_pill_tween_should_not_rebuild_unchanged_rows(cx: &mut TestAppContext) {
+        let (workspace, cx) = workspace(cx);
+        for _ in 0..3 {
+            cx.dispatch_action(NewTab);
+        }
+        settle_rows(cx);
+        assert_eq!(tab_count(&workspace, cx), 4);
+        let ids: Vec<TabId> =
+            workspace.read_with(cx, |this, _| this.tabs.iter().map(|tab| tab.id).collect());
+        let rebuilt = |id: TabId, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |this, app| {
+                this.row_cache
+                    .rows
+                    .get(&id)
+                    .expect("row drawn")
+                    .read(app)
+                    .rebuilds
+                    .get()
+            })
+        };
+        let before: Vec<usize> = ids.iter().map(|&id| rebuilt(id, cx)).collect();
+        // New tabs land last and take the selection; click the first row instead. Its
+        // pill eases over `PILL`, rebuilding the rows it touches and no others.
+        click(cx, row_at(0), MouseButton::Left, 1);
+        assert_eq!(workspace.read_with(cx, |this, _| this.active), 0);
+        cx.run_until_parked();
+        std::thread::sleep(motion::PILL + Duration::from_millis(20));
+        cx.run_until_parked();
+        for (index, &id) in ids.iter().enumerate() {
+            if index == 0 || index == 3 {
+                assert!(
+                    rebuilt(id, cx) > before[index],
+                    "row {index} rebuilds with the pill"
+                );
+            } else {
+                // At most the click's own full-redraw frames, not the tween's.
+                assert!(
+                    rebuilt(id, cx) <= before[index] + 2,
+                    "row {index} rebuilt {} times",
+                    rebuilt(id, cx) - before[index]
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn tab_switch_fades_should_keep_the_pane_layout_cached(cx: &mut TestAppContext) {
+        let (workspace, cx) = workspace(cx);
+        for _ in 0..2 {
+            cx.dispatch_action(NewTab);
+        }
+        settle_rows(cx);
+        assert_eq!(tab_count(&workspace, cx), 3);
+        let layouts = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |this, _| this.resting_layouts.get())
+        };
+        let before = layouts(cx);
+        click(cx, row_at(0), MouseButton::Left, 1);
+        std::thread::sleep(motion::PILL + Duration::from_millis(20));
+        cx.run_until_parked();
+        assert_eq!(layouts(cx), before);
+    }
+
+    #[gpui::test]
+    fn drag_over_inside_the_same_row_should_not_relayout_panes(cx: &mut TestAppContext) {
+        let (workspace, cx) = workspace(cx);
+        let id = workspace.read_with(cx, |this, _| this.tabs[0].id);
+        workspace.update(cx, |this, _| {
+            this.dragging = Some(RowDrag {
+                item: Item::Tab(id),
+                grab: point(px(0.), px(0.)),
+                slot_top: px(0.),
+                into: None,
+            });
+        });
+        let layouts = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |this, _| this.resting_layouts.get())
+        };
+        let before = layouts(cx);
+        // Same row, three pointer moves: one layout pass each, not the old two.
+        for y in [10., 12., 11.] {
+            workspace.update(cx, |this, cx| this.drag_over(y, px(0.), cx));
+        }
+        assert_eq!(layouts(cx), before + 3);
     }
 
     fn scratch_dir(name: &str) -> std::path::PathBuf {

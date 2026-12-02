@@ -76,6 +76,27 @@ are marked `Modified for Kil`:
 
 - `src/text_system.rs`: `layout_shared`, `extend_font_runs`, and `shape_line` calling it.
 
+## The change: a cached view is rebuilt only when it is notified
+
+`AnyView::cached` documents that a view's previous layout and paint are recycled unless the
+view itself was notified, or `Window::refresh` asked for everything to be rebuilt. The code
+did more: while *any* view rebuilt its element it set `window.refreshing`, so every view
+nested under it missed its cache and rebuilt too — a cached child was at the mercy of its
+parent's redrawing. Kil puts every sidebar row behind its own cached view
+(`Workspace::row_cache`), rebuilt only when the row's input changes; with the cascade in
+place the rows rebuilt whenever the sidebar did, which is every frame of every animation.
+
+Now a view rebuilding its element no longer sets `window.refreshing`: nested views keep
+their caches and re-render when notified, as the docs promise. `Window::refresh()` still
+sets the flag for the whole frame, so a global refresh still rebuilds everything. Kil's
+views are entity-backed and draw only from their own state, so none of them depends on
+rebuilding with its parent.
+
+Every changed place is marked `Modified for Kil`:
+
+- `src/view.rs`: `AnyView`'s prepaint and paint no longer wrap the rebuild in
+  `window.refreshing`.
+
 ## Updating gpui
 
 Copy the new version's crate from `~/.cargo/registry/src/*/gpui-<version>` here, without

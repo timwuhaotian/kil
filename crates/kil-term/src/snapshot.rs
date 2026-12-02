@@ -238,6 +238,9 @@ pub struct Frame {
     pub display_offset: usize,
     /// Lines of scrollback available.
     pub history: usize,
+    /// Internal resolved-color cache; hidden so external `Frame` test literals keep working.
+    #[doc(hidden)]
+    pub colors: ColorCache,
 }
 
 impl Frame {
@@ -278,9 +281,9 @@ impl Frame {
         self.cursor_blinking = term.cursor_style().blinking;
 
         let offset = i32::try_from(content.display_offset).unwrap_or(i32::MAX);
-        // Resolved once per frame, so each cell's colors are one index instead of an
-        // override check plus a palette match (measured ~6% of the UI thread while streaming).
-        let table = ColorTable::new(content.colors, palette);
+        // Each cell's colors are one index; the table itself is rebuilt only for a palette
+        // or runtime color-override change, not for every output snapshot.
+        let table = self.colors.update(content.colors, palette);
         for indexed in content.display_iter {
             let cell = indexed.cell;
             let mut flags = CellFlags::default();
@@ -340,8 +343,48 @@ impl Frame {
     }
 }
 
+/// Snapshot color-cache storage; implementation details are private.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct ColorCache {
+    table: ColorTable,
+    colors: Colors,
+    palette: Palette,
+    generation: u64,
+    ready: bool,
+}
+
+impl std::fmt::Debug for ColorCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColorCache")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ColorCache {
+    fn update(&mut self, colors: &Colors, palette: &Palette) -> &ColorTable {
+        let same_colors = (0..COUNT).all(|slot| self.colors[slot] == colors[slot]);
+        if self.ready && same_colors && self.palette == *palette {
+            return &self.table;
+        }
+        self.colors = *colors;
+        self.palette.clone_from(palette);
+        self.table = ColorTable::new(colors, palette);
+        self.generation = self.generation.wrapping_add(1);
+        self.ready = true;
+        &self.table
+    }
+}
+
 /// alacritty's color slots with runtime overrides (OSC 4/10/11) applied over `Palette`.
 struct ColorTable([Rgba; COUNT]);
+
+impl Default for ColorTable {
+    fn default() -> Self {
+        Self([Rgba::default(); COUNT])
+    }
+}
 
 impl ColorTable {
     fn new(colors: &Colors, palette: &Palette) -> Self {
@@ -414,6 +457,34 @@ mod tests {
     fn indexed_should_use_palette_for_ansi_range() {
         let palette = Palette::default();
         assert_eq!(palette.indexed(9), palette.ansi[9]);
+    }
+
+    #[test]
+    fn color_table_should_rebuild_only_when_its_inputs_change() {
+        let mut term = Term::new(term_config(100), &SIZE, VoidListener);
+        replay(&mut term, b"\x1b[31mX");
+        let mut frame = Frame::default();
+        let palette = Palette::default();
+
+        frame.fill(&term, &palette);
+        assert_eq!(frame.colors.generation, 1);
+        frame.fill(&term, &palette);
+        assert_eq!(frame.colors.generation, 1, "unchanged inputs reuse it");
+
+        let mut restyled = palette.clone();
+        restyled.ansi[1] = Rgba::hex(0x123456);
+        frame.fill(&term, &restyled);
+        assert_eq!(frame.colors.generation, 2);
+        assert_eq!(frame.cells[0].fg, Rgba::hex(0x123456));
+        frame.fill(&term, &restyled);
+        assert_eq!(frame.colors.generation, 2);
+
+        replay(&mut term, b"\x1b]4;1;rgb:ab/cd/ef\x07");
+        frame.fill(&term, &restyled);
+        assert_eq!(frame.colors.generation, 3, "an OSC 4 override rebuilds it");
+        assert_eq!(frame.cells[0].fg, Rgba::hex(0xabcdef));
+        frame.fill(&term, &restyled);
+        assert_eq!(frame.colors.generation, 3);
     }
 
     #[test]

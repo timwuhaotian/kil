@@ -53,7 +53,7 @@ use ring::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, copy, split},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, split},
     net::{TcpListener, TcpStream, UnixStream},
     process::{Child, Command},
     sync::{Semaphore, mpsc, watch},
@@ -107,6 +107,7 @@ const MAX_CONNECTIONS: usize = 16;
 const MAX_SHIM_CONNECTIONS: usize = 16;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_AUTH_LINE: usize = 128;
+const RELAY_BUFFER_SIZE: usize = 64 * 1024;
 const FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const FAILURE_BUDGET: u32 = 5;
 const MAX_FAILURE_IPS: usize = 4096;
@@ -1207,18 +1208,21 @@ async fn handle_connection(
     auth: Arc<Mutex<Auth>>,
     auth_gate: Arc<Semaphore>,
 ) -> Result<()> {
-    // Serialize authentication (TLS handshake included) so no number of
-    // sockets parallelizes guessing; a phone's quick success releases it.
-    let Ok(Ok(auth_permit)) = tokio::time::timeout(AUTH_TIMEOUT, auth_gate.acquire_owned()).await
-    else {
-        return Ok(());
-    };
+    // A silent TCP peer must not stop other sockets from completing TLS. Only
+    // the KIL exchange is serialized, keeping password attempts under one gate.
     let deadline = tokio::time::Instant::now() + AUTH_TIMEOUT;
     let Ok(Ok(tls)) = tokio::time::timeout_at(deadline, acceptor.accept(tcp)).await else {
-        fail_penalty(&auth, peer.ip()).await;
+        if let Ok(Ok(_permit)) = tokio::time::timeout(AUTH_TIMEOUT, auth_gate.acquire_owned()).await
+        {
+            fail_penalty(&auth, peer.ip()).await;
+        }
         return Ok(());
     };
     let mut reader = BufReader::new(tls);
+    let Ok(Ok(auth_permit)) = tokio::time::timeout_at(deadline, auth_gate.acquire_owned()).await
+    else {
+        return Ok(());
+    };
     let outcome = tokio::time::timeout_at(deadline, authenticate(&mut reader, &auth))
         .await
         .ok()
@@ -1260,19 +1264,36 @@ async fn handle_connection(
             .await
             .context("forward pipelined wire bytes")?;
     }
-    let (mut a, mut b) = split(tls);
-    let (mut c, mut d) = split(unix);
-    let mut t1 = tokio::spawn(async move {
-        let _ = copy(&mut a, &mut d).await;
-    });
-    let mut t2 = tokio::spawn(async move {
-        let _ = copy(&mut c, &mut b).await;
-    });
-    tokio::select! {
-        _ = &mut t1 => t2.abort(),
-        _ = &mut t2 => t1.abort(),
-    }
+    pump_bidirectional(tls, unix).await;
     Ok(())
+}
+
+async fn pump<R, W>(reader: &mut R, writer: &mut W) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buffer = vec![0u8; RELAY_BUFFER_SIZE];
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            return writer.flush().await;
+        }
+        writer.write_all(&buffer[..read]).await?;
+    }
+}
+
+async fn pump_bidirectional<A, B>(a: A, b: B)
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut a_reader, mut a_writer) = split(a);
+    let (mut b_reader, mut b_writer) = split(b);
+    tokio::select! {
+        _ = pump(&mut a_reader, &mut b_writer) => {}
+        _ = pump(&mut b_reader, &mut a_writer) => {}
+    }
 }
 
 /// The wire protocol's `Remote` frame (kind 19, empty): a u32 length of 1, the kind, no
@@ -1630,6 +1651,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relay_pump_reads_64_kib_chunks() {
+        struct Probe<'a> {
+            bytes: &'a [u8],
+            largest_buffer: usize,
+        }
+
+        impl AsyncRead for Probe<'_> {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buffer: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                self.largest_buffer = self.largest_buffer.max(buffer.remaining());
+                let count = self.bytes.len().min(buffer.remaining());
+                buffer.put_slice(&self.bytes[..count]);
+                self.bytes = &self.bytes[count..];
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let bytes = vec![7u8; RELAY_BUFFER_SIZE * 2 + 1];
+        let mut reader = Probe {
+            bytes: &bytes,
+            largest_buffer: 0,
+        };
+        let mut written = Vec::new();
+        pump(&mut reader, &mut written).await.unwrap();
+        assert_eq!(reader.largest_buffer, RELAY_BUFFER_SIZE);
+        assert_eq!(written, bytes);
+    }
+
+    #[tokio::test]
     async fn auth_lines_are_bounded_and_need_a_newline() {
         let mut ok: &[u8] = b"KIL3\n";
         assert_eq!(read_auth_line(&mut ok).await.as_deref(), Some("KIL3"));
@@ -1788,6 +1841,49 @@ mod tests {
             }
         });
         socket
+    }
+
+    #[tokio::test]
+    async fn a_stalled_tls_handshake_does_not_block_another() {
+        let dir = scratch_dir("concurrent-handshakes");
+        let (state, acceptor) = load_or_create_state(&dir, false).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(state.cert_der.clone()))
+            .unwrap();
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let auth = Arc::new(Mutex::new(Auth::from_state(&dir, &state)));
+        let relay = Relay {
+            socket_path: dir.join("server.sock"),
+            tags_remote: false,
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server = tokio::spawn(serve(listener, acceptor, relay, auth, shutdown_rx));
+
+        let stalled = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let connected = tokio::time::timeout(
+            Duration::from_secs(2),
+            connector.connect(rustls::pki_types::ServerName::try_from("kil").unwrap(), tcp),
+        )
+        .await
+        .expect("a stalled handshake does not hold the authentication gate");
+        assert!(connected.is_ok());
+
+        drop(stalled);
+        shutdown_tx.send(true).unwrap();
+        server.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

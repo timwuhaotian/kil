@@ -18,6 +18,16 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
   bundle no longer drags in the AV1 encoder, the unused image decoder stack, or gpui's
   Linux backends.
 
+- **A quieter sidebar (performance pass, part 2).** Each row and group header is now its own
+  cached view, rebuilt only when what it draws changes (title, status, hover, rename, the
+  pill), instead of on every redraw: a cursor blink, new output or a hover crossing rebuilds
+  no rows at all, and the selection pill rebuilds only the two rows it touches. A dragged
+  row's preview is built when the drag starts, not on every render; the rows' group summaries
+  and the New Tab key label are computed once per change. Typing and resize read the terminal
+  under one lock instead of three, and a live resize runs at most 30 times a second. The
+  remote bridge pumps its tunnels in 64 KiB records instead of 8 KiB and handshakes new
+  connections concurrently instead of one at a time.
+
 ## 0.0.44 — 2026-11-30
 
 - **New app icon.** The `>_` of a prompt drawn in grains on a night plate, in the style of Tap's

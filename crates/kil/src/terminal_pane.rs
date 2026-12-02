@@ -11,10 +11,10 @@ use std::{
 
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    App, AsyncApp, Bounds, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths,
-    FocusHandle, Focusable, InputHandler, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString, Size,
-    Task, UTF16Selection, WeakEntity, Window, actions, div, point, prelude::*,
+    App, AsyncApp, BackgroundExecutor, Bounds, ClipboardItem, Context, Entity, EventEmitter,
+    ExternalPaths, FocusHandle, Focusable, InputHandler, KeyDownEvent, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent,
+    SharedString, Size, Task, UTF16Selection, WeakEntity, Window, actions, div, point, prelude::*,
 };
 use kil_term::{
     Client, Frame, GridSize, MemoryProbe, Palette, SelectionKind, Session, SessionConfig,
@@ -37,6 +37,8 @@ const INFO_DEBOUNCE: Duration = Duration::from_millis(250);
 /// A restored job is typed this long after its shell started, if the shell's line editor
 /// never announced itself (see [`TerminalPane::rerun`]).
 const RERUN_FALLBACK: Duration = Duration::from_secs(3);
+/// Live divider drags reflow scrollback at display-independent intervals, not once per frame.
+const RESIZE_INTERVAL: Duration = Duration::from_millis(33);
 
 /// What a pane tells its tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +99,52 @@ enum Status {
 pub struct Geometry {
     pub origin: Point<Pixels>,
     pub cell: Size<Pixels>,
+}
+
+#[derive(Default)]
+struct ResizeThrottle {
+    last: Option<Instant>,
+    pending: Option<GridSize>,
+    scheduled: bool,
+}
+
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+enum ResizeAction {
+    Apply,
+    Defer(Duration),
+    Coalesced,
+}
+
+impl ResizeThrottle {
+    fn request(&mut self, size: GridSize, now: Instant) -> ResizeAction {
+        let elapsed = self
+            .last
+            .map_or(RESIZE_INTERVAL, |last| now.saturating_duration_since(last));
+        if elapsed >= RESIZE_INTERVAL {
+            self.last = Some(now);
+            self.pending = None;
+            return ResizeAction::Apply;
+        }
+        self.pending = Some(size);
+        if self.scheduled {
+            ResizeAction::Coalesced
+        } else {
+            self.scheduled = true;
+            ResizeAction::Defer(RESIZE_INTERVAL.saturating_sub(elapsed))
+        }
+    }
+
+    fn applied(&mut self, now: Instant) {
+        self.last = Some(now);
+        self.pending = None;
+    }
+
+    fn flush(&mut self, now: Instant) -> Option<GridSize> {
+        self.scheduled = false;
+        let size = self.pending.take()?;
+        self.last = Some(now);
+        Some(size)
+    }
 }
 
 /// Each row's shape-run text as last laid out, so an unchanged run hands `shape_line` the same
@@ -163,6 +211,9 @@ pub struct TerminalPane {
     /// [`Self::refresh_info`]).
     stale: bool,
     grid: Option<GridSize>,
+    resize: ResizeThrottle,
+    resize_tx: mpsc::UnboundedSender<()>,
+    background: BackgroundExecutor,
     pub(crate) geometry: Option<Geometry>,
     pub(crate) marked_text: Option<String>,
     /// Drawn over the pane as a view of its own; see [`TerminalCursor`].
@@ -231,6 +282,7 @@ impl TerminalPane {
         config.palette = cx.global::<Theme>().terminal.clone();
 
         let (tx, rx) = mpsc::unbounded();
+        let (resize_tx, resize_rx) = mpsc::unbounded();
         let sink = move |event| {
             let _ = tx.unbounded_send(event);
         };
@@ -254,6 +306,7 @@ impl TerminalPane {
                 let _ = this.update(cx, |pane, cx| pane.attach(result, cx));
             }),
             cx.spawn(async move |this, cx| pump(this, rx, cx).await),
+            cx.spawn(async move |this, cx| resize_pump(this, resize_rx, cx).await),
         ];
         let pane = cx.entity();
         let cursor = cx.new(|cx| TerminalCursor::new(&pane, cx));
@@ -278,6 +331,9 @@ impl TerminalPane {
             row_texts: RowTexts::default(),
             stale: true,
             grid: None,
+            resize: ResizeThrottle::default(),
+            resize_tx,
+            background: cx.background_executor().clone(),
             geometry: None,
             marked_text: None,
             cursor,
@@ -548,6 +604,7 @@ impl TerminalPane {
             Ok(session) => {
                 if let Some(grid) = self.grid {
                     session.resize(grid);
+                    self.resize.applied(Instant::now());
                 }
                 // An attached session started with whatever theme was on then.
                 session.set_palette(&cx.global::<Theme>().terminal);
@@ -633,8 +690,16 @@ impl TerminalPane {
         // scrollback and pulled it back above the prompt, which sat at the bottom.
         if self.grid != Some(grid) && !self.frozen {
             self.grid = Some(grid);
-            if let Some(session) = &self.session {
-                session.resize(grid);
+            if self.session.is_some() {
+                match self.resize.request(grid, Instant::now()) {
+                    ResizeAction::Apply => {
+                        if let Some(session) = &self.session {
+                            session.resize(grid);
+                        }
+                    }
+                    ResizeAction::Defer(delay) => self.schedule_resize_flush(delay),
+                    ResizeAction::Coalesced => {}
+                }
             }
         }
         // Skipped when nothing changed, e.g. for a cursor blink: the copy holds the terminal
@@ -647,12 +712,47 @@ impl TerminalPane {
         }
     }
 
+    fn schedule_resize_flush(&self, delay: Duration) {
+        let tx = self.resize_tx.clone();
+        let timer = self.background.timer(delay);
+        self.background
+            .spawn(async move {
+                timer.await;
+                // A trailing flush applies the latest size even after the divider stops moving.
+                let _ = tx.unbounded_send(());
+            })
+            .detach();
+    }
+
+    fn flush_resize(&mut self) {
+        let Some(size) = self.resize.flush(Instant::now()) else {
+            return;
+        };
+        if let Some(session) = &self.session {
+            session.resize(size);
+        }
+    }
+
     fn send(&mut self, bytes: impl Into<Cow<'static, [u8]>>, cx: &mut Context<Self>) {
+        self.send_inner(bytes, false, cx);
+    }
+
+    fn send_pre_keyed(&mut self, bytes: impl Into<Cow<'static, [u8]>>, cx: &mut Context<Self>) {
+        self.send_inner(bytes, true, cx);
+    }
+
+    fn send_inner(
+        &mut self,
+        bytes: impl Into<Cow<'static, [u8]>>,
+        pre_keyed: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = &self.session else { return };
         // Typing before the restored job ran: the user has taken the pane over.
         self.rerun = None;
-        session.scroll_to_bottom();
-        session.clear_selection();
+        if !pre_keyed {
+            let _ = session.pre_key();
+        }
         session.write(bytes);
         self.last_input = Instant::now();
         self.show_cursor(cx);
@@ -669,8 +769,9 @@ impl TerminalPane {
         }
         let Some(session) = &self.session else { return };
         let option_as_meta = cx.global::<Settings>().option_as_meta;
-        if let Some(bytes) = keys::encode(&event.keystroke, session.input_mode(), option_as_meta) {
-            self.send(bytes, cx);
+        let mode = session.pre_key();
+        if let Some(bytes) = keys::encode(&event.keystroke, mode, option_as_meta) {
+            self.send_pre_keyed(bytes, cx);
             cx.stop_propagation();
         }
     }
@@ -860,6 +961,7 @@ impl TerminalPane {
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.flush_resize();
         if self.forwarding {
             if event.button == MouseButton::Left {
                 self.forward_up(event.position, event.modifiers);
@@ -921,18 +1023,18 @@ impl TerminalPane {
             return;
         };
         let Some(session) = &self.session else { return };
-        let bracketed = session.input_mode().bracketed_paste();
+        let bracketed = session.pre_key().bracketed_paste();
         let Some(bytes) = keys::paste_clipboard(item.text().as_deref(), bracketed) else {
             return;
         };
-        self.send(bytes, cx);
+        self.send_pre_keyed(bytes, cx);
     }
 
     /// Files dropped on the pane are typed as their paths, the way Terminal.app does it.
     fn drop_files(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
-        let bracketed = session.input_mode().bracketed_paste();
-        self.send(keys::drop(paths.paths(), bracketed), cx);
+        let bracketed = session.pre_key().bracketed_paste();
+        self.send_pre_keyed(keys::drop(paths.paths(), bracketed), cx);
     }
 
     fn clear_scrollback(&mut self, _: &ClearScrollback, _: &mut Window, cx: &mut Context<Self>) {
@@ -1087,6 +1189,25 @@ fn dir_name(dir: &std::path::Path) -> String {
     }
     dir.file_name()
         .map_or(abbreviated, |name| name.to_string_lossy().into_owned())
+}
+
+/// Applies the latest requested grid after the resize throttle's trailing timer.
+async fn resize_pump(
+    this: WeakEntity<TerminalPane>,
+    mut rx: mpsc::UnboundedReceiver<()>,
+    cx: &mut AsyncApp,
+) {
+    while rx.next().await.is_some() {
+        if this
+            .update(cx, |pane, cx| {
+                pane.flush_resize();
+                cx.notify();
+            })
+            .is_err()
+        {
+            return;
+        }
+    }
 }
 
 /// Feeds session events to the pane in batches: one entity update per wakeup, not per event.
@@ -1252,10 +1373,7 @@ mod tests {
         // Same buffer, so the second hand-out is an `Arc` bump, not a copy.
         assert_eq!(again.as_str().as_ptr(), first.as_str().as_ptr());
         assert_eq!(again.as_ref(), "make");
-        assert_eq!(
-            texts.rebuilds, 1,
-            "an unchanged run is shared, not rebuilt"
-        );
+        assert_eq!(texts.rebuilds, 1, "an unchanged run is shared, not rebuilt");
     }
 
     #[test]
@@ -1268,6 +1386,36 @@ mod tests {
         assert_eq!(texts.rebuilds, 2);
         assert_eq!(texts.share(0, 0, "make all"), changed);
         assert_eq!(texts.rebuilds, 2, "the rebuilt text is shared from then on");
+    }
+
+    #[test]
+    fn resize_bursts_should_coalesce_and_flush_the_latest_size() {
+        let start = Instant::now();
+        let first = GridSize {
+            rows: 24,
+            cols: 80,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let middle = GridSize { cols: 100, ..first };
+        let last = GridSize { cols: 120, ..first };
+        let mut throttle = ResizeThrottle::default();
+
+        assert_eq!(throttle.request(first, start), ResizeAction::Apply);
+        assert_eq!(
+            throttle.request(middle, start + Duration::from_millis(10)),
+            ResizeAction::Defer(Duration::from_millis(23))
+        );
+        assert_eq!(
+            throttle.request(last, start + Duration::from_millis(20)),
+            ResizeAction::Coalesced
+        );
+        assert_eq!(
+            throttle.flush(start + RESIZE_INTERVAL),
+            Some(last),
+            "the trailing flush must not apply the middle of the burst"
+        );
+        assert_eq!(throttle.flush(start + RESIZE_INTERVAL), None);
     }
 
     #[test]

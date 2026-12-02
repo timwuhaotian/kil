@@ -25,6 +25,8 @@ const STYLE: Flags = Flags::BOLD
     .union(Flags::INVERSE)
     .union(Flags::HIDDEN)
     .union(Flags::STRIKEOUT);
+/// Enough rows to amortize lock handoffs without holding off the parser for a whole scrollback.
+const BAND_ROWS: i32 = 512;
 
 /// A session's terminal, readable from another thread after the session is gone.
 #[derive(Clone)]
@@ -41,15 +43,51 @@ impl Transcript {
     /// lines stay joined, so they re-wrap at any width. `None` while a full-screen program
     /// shows the alternate screen: the primary one is hidden then, and unchanged.
     ///
-    /// Takes the terminal lock for the whole copy, which the PTY thread parses under: call it
-    /// off the UI thread, and not per frame.
+    /// The lock is handed off between row bands so the PTY parser can run during a long save.
     #[must_use]
     pub fn render(&self) -> Option<Vec<u8>> {
-        encode(&self.term.lock())
+        render_banded(&self.term)
     }
 }
 
-pub(crate) fn encode<T: EventListener>(term: &Term<T>) -> Option<Vec<u8>> {
+fn render_banded<T: EventListener>(term: &FairMutex<Term<T>>) -> Option<Vec<u8>> {
+    let mut guard = term.lock();
+    if guard.mode().contains(TermMode::ALT_SCREEN) {
+        return None;
+    }
+    let grid = guard.grid();
+    let mut line = grid.topmost_line();
+    let last = grid.cursor.point.line;
+    let mut paint =
+        Painter::with_capacity((grid.history_size() + grid.screen_lines()) * grid.columns());
+
+    loop {
+        let band_end = last.min(alacritty_terminal::index::Line(line.0 + BAND_ROWS - 1));
+        let grid = guard.grid();
+        while line <= band_end {
+            if !paint.row(&grid[line]) {
+                // Ends the line before the newline, so a background color doesn't bleed into it.
+                paint.reset();
+                paint.raw(b"\r\n");
+            }
+            line += 1;
+        }
+        if line > last {
+            break;
+        }
+        drop(guard);
+        guard = term.lock();
+        if guard.mode().contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+    }
+    drop(guard);
+    paint.reset();
+    Some(paint.out)
+}
+
+#[cfg(test)]
+fn encode<T: EventListener>(term: &Term<T>) -> Option<Vec<u8>> {
     if term.mode().contains(TermMode::ALT_SCREEN) {
         return None;
     }
@@ -71,8 +109,8 @@ pub(crate) fn encode<T: EventListener>(term: &Term<T>) -> Option<Vec<u8>> {
 
 /// Writes cells as text plus the SGR changes between them.
 ///
-/// It runs under the terminal lock, over every cell of the scrollback (DESIGN.md §4.9), so
-/// the per-cell path allocates nothing and touches no reference counts.
+/// It runs over every cell of the scrollback (DESIGN.md §4.9), so the per-cell path allocates
+/// nothing and touches no reference counts.
 pub(crate) struct Painter {
     pub(crate) out: Vec<u8>,
     pen: Pen,
@@ -273,6 +311,14 @@ pub(crate) fn replay<T: EventListener>(term: &mut Term<T>, bytes: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        thread,
+    };
+
     use alacritty_terminal::{event::VoidListener, index::Line, term::Config};
 
     use super::*;
@@ -346,6 +392,48 @@ mod tests {
             "\x1b[0;1;31mA\x1b[0;92mB\x1b[0;92;48;5;208mC\x1b[0;38;2;1;2;3mD\
              \x1b[0;2;3;4;7;9mE\x1b[0m F\r\n\r\n"
         );
+    }
+
+    #[test]
+    fn banded_render_should_match_single_lock_encoding() {
+        let lines: Vec<u8> = (1..=1_200)
+            .flat_map(|n| format!("\x1b[1;31mline {n}\x1b[0m\r\n").into_bytes())
+            .collect();
+        let original = term_with(&lines, SIZE);
+        let expected = encode(&original).unwrap();
+        assert_eq!(render_banded(&FairMutex::new(original)), Some(expected));
+    }
+
+    #[test]
+    fn banded_render_should_let_another_reader_take_the_lock() {
+        let lines: Vec<u8> = (1..=1_200)
+            .flat_map(|n| format!("line {n}\r\n").into_bytes())
+            .collect();
+        let original = term_with(&lines, SIZE);
+        let term = Arc::new(FairMutex::new(original));
+        let locks = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let (term, locks, stop) = (Arc::clone(&term), Arc::clone(&locks), Arc::clone(&stop));
+            thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    drop(term.lock());
+                    locks.fetch_add(1, Ordering::AcqRel);
+                }
+            })
+        };
+        while locks.load(Ordering::Acquire) == 0 {
+            thread::yield_now();
+        }
+
+        let before = locks.load(Ordering::Acquire);
+        let bytes = render_banded(&term);
+        let during = locks.load(Ordering::Acquire) - before;
+        stop.store(true, Ordering::Release);
+        reader.join().unwrap();
+
+        assert!(bytes.is_some());
+        assert!(during > 0, "a band boundary must release the terminal");
     }
 
     #[test]

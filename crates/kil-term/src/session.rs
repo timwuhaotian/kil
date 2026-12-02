@@ -14,7 +14,7 @@ use std::{
 };
 
 use alacritty_terminal::{
-    event::WindowSize,
+    event::{EventListener, WindowSize},
     grid::{Dimensions, Scroll},
     index::{Column, Line, Point, Side},
     selection::{Selection, SelectionType},
@@ -501,6 +501,17 @@ impl Session {
         InputMode(*self.term.lock().mode())
     }
 
+    /// Reads input encoding and prepares the view for a keystroke under one terminal lock.
+    /// A live, unselected viewport takes the fast path without dirtying a fresh snapshot.
+    #[must_use]
+    pub fn pre_key(&self) -> InputMode {
+        let (mode, changed) = prepare_for_key(&mut self.term.lock());
+        if changed {
+            self.events.mark_dirty();
+        }
+        mode
+    }
+
     /// Scrolls the viewport by `lines` (positive = back in history).
     pub fn scroll(&self, lines: i32) {
         self.term.lock().scroll_display(Scroll::Delta(lines));
@@ -509,8 +520,11 @@ impl Session {
 
     /// Returns the viewport to the live screen.
     pub fn scroll_to_bottom(&self) {
-        self.term.lock().scroll_display(Scroll::Bottom);
-        self.events.mark_dirty();
+        let mut term = self.term.lock();
+        if term.grid().display_offset() != 0 {
+            term.scroll_display(Scroll::Bottom);
+            self.events.mark_dirty();
+        }
     }
 
     /// Drops all scrollback. The allocator keeps the pages for reuse (DESIGN.md §5.1).
@@ -544,8 +558,10 @@ impl Session {
 
     /// Removes the selection.
     pub fn clear_selection(&self) {
-        self.term.lock().selection = None;
-        self.events.mark_dirty();
+        let mut term = self.term.lock();
+        if term.selection.take().is_some() {
+            self.events.mark_dirty();
+        }
     }
 
     /// The OSC 8 hyperlink at `cell`, if the program put one there.
@@ -635,6 +651,16 @@ impl Session {
     }
 }
 
+fn prepare_for_key<T: EventListener>(term: &mut Term<T>) -> (InputMode, bool) {
+    let mode = InputMode(*term.mode());
+    let scrolled = term.grid().display_offset() != 0;
+    if scrolled {
+        term.scroll_display(Scroll::Bottom);
+    }
+    let selected = term.selection.take().is_some();
+    (mode, scrolled || selected)
+}
+
 fn grid_point(term: &Term<EventProxy>, cell: ViewportCell) -> (Point, Side) {
     let row = cell.row.min(term.screen_lines().saturating_sub(1));
     let line = i32::try_from(row).unwrap_or(i32::MAX)
@@ -660,7 +686,47 @@ impl Drop for Session {
 mod tests {
     use std::time::Duration;
 
+    use alacritty_terminal::event::VoidListener;
+
     use super::*;
+    use crate::transcript::replay;
+
+    const SIZE: GridSize = GridSize {
+        rows: 2,
+        cols: 10,
+        cell_width: 8,
+        cell_height: 16,
+    };
+
+    #[test]
+    fn pre_key_should_leave_a_live_unselected_view_unchanged() {
+        let mut term = Term::new(term_config(100), &SIZE, VoidListener);
+        let (mode, changed) = prepare_for_key(&mut term);
+        assert_eq!(mode, InputMode::default());
+        assert!(!changed, "the fast path must not request another snapshot");
+        assert_eq!(term.grid().display_offset(), 0);
+        assert!(term.selection.is_none());
+    }
+
+    #[test]
+    fn pre_key_should_scroll_and_clear_selection_as_one_mutation() {
+        let mut term = Term::new(term_config(100), &SIZE, VoidListener);
+        replay(&mut term, b"one\r\ntwo\r\nthree\r\nfour");
+        term.scroll_display(Scroll::Delta(1));
+        term.selection = Some(Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(0)),
+            Side::Left,
+        ));
+
+        let (_, changed) = prepare_for_key(&mut term);
+        assert!(changed);
+        assert_eq!(term.grid().display_offset(), 0);
+        assert!(term.selection.is_none());
+
+        let (_, changed_again) = prepare_for_key(&mut term);
+        assert!(!changed_again, "a second key takes the clean fast path");
+    }
 
     #[test]
     fn remote_presence_needs_an_attached_phone_and_a_recent_keystroke() {
