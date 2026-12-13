@@ -31,7 +31,7 @@ objc2-foundation.workspace = true
 objc2-user-notifications.workspace = true
 # qr.rs only reads QrCode::to_colors()/width(); the renderers are unused. Defaults pull the
 # svg renderer and a second copy of `image` (0.24) for no caller.
-qrcode = { version = "0.13", default-features = false }
+qrcode = { version = "0.15", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
