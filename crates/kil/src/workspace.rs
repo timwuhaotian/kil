@@ -80,8 +80,9 @@ const SIDEBAR_MIN: f32 = 160.;
 const SIDEBAR_MAX: f32 = 400.;
 const SIDEBAR_TOP: f32 = 52.;
 const ROW_HEIGHT: f32 = 44.;
-/// A group's header: one line, lighter than the tab rows under it (A30).
-const GROUP_HEIGHT: f32 = 28.;
+/// A group's header: a heading, so its name is set larger than the rows' titles, though
+/// its line is still lighter than the two-line rows under it (A30).
+const GROUP_HEIGHT: f32 = 36.;
 /// How far a group's rows sit in from the others; its rail runs down the middle of the gap.
 const GROUP_INDENT: f32 = 12.;
 /// What a new group, or one whose name was emptied, is called.
@@ -4237,11 +4238,11 @@ fn group_name(name: SharedString, editing: Option<Entity<TextField>>, chrome: Ch
     let name_box = div()
         .flex_1()
         .min_w_0()
-        .text_size(px(12.))
-        .font_weight(FontWeight::SEMIBOLD);
+        .text_size(px(14.))
+        .font_weight(FontWeight::BOLD);
     match editing {
         Some(field) => name_box.text_color(chrome.text).child(field),
-        None => name_box.truncate().text_color(chrome.muted).child(name),
+        None => name_box.truncate().text_color(chrome.text).child(name),
     }
 }
 
@@ -4252,7 +4253,7 @@ fn group_summary(count: usize, status: TabStatus, chrome: Chrome) -> Div {
         .flex()
         .items_center()
         .gap(px(6.))
-        .text_size(px(11.))
+        .text_size(px(12.))
         .text_color(chrome.muted)
         .child(count.to_string())
         .when(status != TabStatus::Idle, |summary| {
@@ -5584,9 +5585,9 @@ mod tests {
             grouping(&workspace, cx),
             grouped(&[("a", None), ("b", Some("srv")), ("c", None), ("d", None)])
         );
-        // a 0–44, the header 44–72, b 72–116, c 116–160, d 160–204. "c" dragged up onto
+        // a 0–44, the header 44–80, b 80–124, c 124–168, d 168–212. "c" dragged up onto
         // "b" takes its place in the group.
-        drag_between(cx, in_list(138.), in_list(94.));
+        drag_between(cx, in_list(146.), in_list(102.));
         assert_eq!(
             grouping(&workspace, cx),
             grouped(&[
@@ -5597,7 +5598,7 @@ mod tests {
             ])
         );
         // "d" dragged up through the group and past its header leaves it, above the header.
-        drag_between(cx, in_list(182.), in_list(60.));
+        drag_between(cx, in_list(190.), in_list(60.));
         assert_eq!(
             grouping(&workspace, cx),
             grouped(&[
@@ -5619,7 +5620,7 @@ mod tests {
             ])
         );
         // Below the last row: the end of the list, in no group.
-        drag_between(cx, in_list(94.), in_list(400.));
+        drag_between(cx, in_list(102.), in_list(400.));
         assert_eq!(
             grouping(&workspace, cx),
             grouped(&[
@@ -5706,8 +5707,8 @@ mod tests {
             this.toggle_group(group, cx);
         });
         settle(cx, motion::ROW_OUT);
-        // a 0–44, the folded header 44–72, c 72–116, d 116–160.
-        drag_between(cx, in_list(94.), in_list(58.));
+        // a 0–44, the folded header 44–80, c 80–124, d 124–168.
+        drag_between(cx, in_list(102.), in_list(58.));
         assert_eq!(
             grouping(&workspace, cx),
             grouped(&[
@@ -5733,9 +5734,9 @@ mod tests {
             this.tabs[2].group = Some(group);
         });
         settle(cx, motion::ROW_SHIFT);
-        // a 0–44 (pinned), the header 44–72, then (b and c out of sight while their group
-        // is dragged) d 72–116 and e 116–160. Down past "d": the group goes after it, whole.
-        drag_between(cx, in_list(58.), in_list(120.));
+        // a 0–44 (pinned), the header 44–80, then (b and c out of sight while their group
+        // is dragged) d 80–124 and e 124–168. Down past "d": the group goes after it, whole.
+        drag_between(cx, in_list(62.), in_list(120.));
         assert_eq!(
             grouping(&workspace, cx),
             grouped(&[
@@ -5748,7 +5749,7 @@ mod tests {
         );
         // Never above a pinned tab.
         settle(cx, motion::ROW_IN);
-        drag_between(cx, in_list(102.), in_list(4.));
+        drag_between(cx, in_list(106.), in_list(4.));
         assert_eq!(
             grouping(&workspace, cx),
             grouped(&[

@@ -6,6 +6,12 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
 
 ## Unreleased
 
+## 0.2.1 — 2026-12-20
+
+- **Group headers stand out.** A tab group's header in the sidebar was set smaller and dimmer
+  than the tab titles under it. It is now a 36 px line with the name in 14 pt bold in the
+  title color, and the tab count it shows when folded in 12 pt.
+
 ## 0.2.0 — 2026-12-03
 
 - **Opt-in hooks for coding agents.** A pane running killi, Claude Code or OMP now keeps a
