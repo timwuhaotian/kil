@@ -40,7 +40,8 @@ owns every process, PID and file descriptor it creates.
   group, out past its header, or below the last row; drag the header to move the whole group.
   Click the header to fold the group away: it shows how many tabs it holds and the most urgent
   of their marks, the active tab stays under it, and `⌘1`…`⌘9` and previous/next tab skip
-  what is folded. Right-click a header to rename or ungroup it. Groups sit below the pinned
+  what is folded. Right-click a header to open a new tab in the group, rename it or ungroup it.
+  Groups sit below the pinned
   tabs. Groups, folds, pinning, tab order and the sidebar's width survive relaunches.
 - **Notifications from programs.** When a program posts one (OSC 9 or 777: killi, Claude
   Code and others do when a long job ends) and its tab isn't in view, macOS shows it —

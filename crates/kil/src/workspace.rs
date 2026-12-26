@@ -958,7 +958,7 @@ impl Workspace {
         self.adopt(live, window, cx);
         if !reopened && self.tabs.is_empty() {
             let cwd = cx.global::<Settings>().default_directory.clone();
-            self.open_tab(cwd, window, cx);
+            self.open_tab(cwd, None, window, cx);
         } else if !reopened {
             self.activate(0, window, cx);
         }
@@ -1287,7 +1287,13 @@ impl Workspace {
         self.new_pane(launch, client, window, cx)
     }
 
-    fn open_tab(&mut self, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_tab(
+        &mut self,
+        cwd: Option<PathBuf>,
+        group: Option<GroupId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // No server is connected yet while the launch's connect runs (§6.4); there is
         // nothing to open a tab in until it answers.
         let Some(client) = self.client.clone() else {
@@ -1299,7 +1305,19 @@ impl Workspace {
             ..Launch::default()
         };
         self.push_tab(launch, &client, window, cx);
-        self.activate(self.tabs.len() - 1, window, cx);
+        let last = self.tabs.len() - 1;
+        let id = self.tabs[last].id;
+        // Into a group it goes after the group's last tab, so the group stays in one piece.
+        if let Some(group) = group {
+            let to = self.group_range(group).map_or(last, |range| range.end);
+            self.rearrange(cx, |this| this.place_tab(last, to, Some(group)));
+        }
+        let index = self
+            .tabs
+            .iter()
+            .position(|tab| tab.id == id)
+            .unwrap_or(last);
+        self.activate(index, window, cx);
     }
 
     /// Adds a tab of one pane after the others, without selecting it.
@@ -3456,6 +3474,12 @@ impl Workspace {
                 };
                 panel
                     .child(item(
+                        "menu-new-tab-in-group",
+                        "New Tab in Group",
+                        Workspace::new_tab_in_group,
+                        cx,
+                    ))
+                    .child(item(
                         "menu-rename-group",
                         "Rename Group…",
                         |this, id, window, cx| this.start_rename(Item::Group(id), window, cx),
@@ -4037,19 +4061,31 @@ fn divider(
 impl Workspace {
     // ── action handlers ───────────────────────────────────────────────────────────────
 
+    fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
+        let cwd = self.new_tab_cwd(cx);
+        self.open_tab(cwd, None, window, cx);
+    }
+
     /// In the default directory if one is set (Settings); otherwise where the focused pane
     /// is. Splits always follow their pane.
-    fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
-        let cwd = cx
-            .global::<Settings>()
+    fn new_tab_cwd(&self, cx: &App) -> Option<PathBuf> {
+        cx.global::<Settings>()
             .default_directory
             .clone()
             .or_else(|| {
                 self.tabs
                     .get(self.active)
                     .and_then(|tab| tab.focused.read(cx).current_dir())
-            });
-        self.open_tab(cwd, window, cx);
+            })
+    }
+
+    /// New Tab in Group: the tab opens after the group's last tab, in that group.
+    fn new_tab_in_group(&mut self, id: GroupId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.group_range(id).is_none() {
+            return;
+        }
+        let cwd = self.new_tab_cwd(cx);
+        self.open_tab(cwd, Some(id), window, cx);
     }
 
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -5689,6 +5725,39 @@ mod tests {
         click(cx, header.center(), MouseButton::Left, 1);
         settle(cx, motion::ROW_IN);
         assert_eq!(shown(cx), vec![true, true, true, true]);
+    }
+
+    #[gpui::test]
+    fn a_group_menu_should_open_a_new_tab_in_the_group(cx: &mut TestAppContext) {
+        let (workspace, cx) = named_tabs(&["a", "b", "c"], cx);
+        let group = workspace.update_in(cx, |this, window, cx| {
+            this.new_group(this.tabs[1].id, window, cx);
+            this.rename = None;
+            let group = this.tabs[1].group.expect("grouped");
+            this.toggle_group(group, cx);
+            group
+        });
+        settle(cx, motion::ROW_OUT);
+        let selector: &'static str = format!("group-{}", group.0).leak();
+        let header = cx.debug_bounds(selector).expect("header drawn");
+        click(cx, header.center(), MouseButton::Right, 1);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let item = cx
+            .debug_bounds("menu-new-tab-in-group")
+            .expect("new tab in group item drawn");
+        click(cx, item.center(), MouseButton::Left, 1);
+        settle(cx, motion::ROW_SHIFT);
+        workspace.read_with(cx, |this, _| {
+            let groups = this.tabs.iter().map(|tab| tab.group).collect::<Vec<_>>();
+            assert_eq!(
+                groups,
+                vec![None, Some(group), Some(group), None],
+                "the new tab went in at the end of the group"
+            );
+            assert_eq!(this.tabs[this.active].group, Some(group));
+            assert!(this.groups[0].collapsed, "the group stayed folded");
+        });
     }
 
     #[gpui::test]

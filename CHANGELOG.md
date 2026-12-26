@@ -6,6 +6,11 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
 
 ## Unreleased
 
+## 0.2.4 — 2026-12-27
+
+- **New Tab in Group.** A tab group's right-click menu now opens a new tab at the end of the
+  group and selects it, leaving the group's fold as it was.
+
 ## 0.2.3 — 2026-12-26
 
 - **Smoother update progress.** The bar now moves at your display’s refresh rate while Kil
