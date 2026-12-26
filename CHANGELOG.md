@@ -6,6 +6,8 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
 
 ## Unreleased
 
+## 0.2.2 — 2026-12-26
+
 - **An empty paste no longer blocks typing.** Kil ignores empty input both locally and when
   sending to a session server, including one still running from an earlier release.
 - **Close split panes in quick succession** without leaving an unresponsive pane behind.
