@@ -110,7 +110,6 @@ fn open(shown: Shown, focus: bool, cx: &mut App) {
                 shown: Shown::UpToDate,
                 step: Step::Checking,
                 bar: Tween::settled(0.),
-                sweep_origin: Instant::now(),
                 poll: None,
             };
             this.show(shown, cx);
@@ -142,9 +141,6 @@ pub struct UpdateWindow {
     step: Step,
     /// The download bar's fill, from 0 to 1.
     bar: Tween,
-    /// When the unknown-total sweep started; its phase is read from the clock, stepped by
-    /// the poll below instead of an endless animation (DESIGN.md §6.4).
-    sweep_origin: Instant,
     /// Reads the working check's step until it ends; idle otherwise.
     poll: Option<Task<()>>,
 }
@@ -171,28 +167,11 @@ impl UpdateWindow {
             loop {
                 cx.background_executor().timer(update::POLL).await;
                 let step = progress.step();
-                if this.update(cx, |this, cx| this.tick(step, cx)).is_err() {
+                if this.update(cx, |this, cx| this.observe(step, cx)).is_err() {
                     return;
                 }
             }
         })
-    }
-
-    /// The poll's work each tick: a new step, and — while the unknown-total sweep runs — a
-    /// redraw for its next position. The sweep is stepped here, at the poll's 100 ms, not
-    /// by an animation that never ends and keeps the display link running for as long as
-    /// the window shows (DESIGN.md §6.4).
-    fn tick(&mut self, step: Step, cx: &mut Context<Self>) {
-        self.observe(step, cx);
-        if self.sweeping() {
-            cx.notify();
-        }
-    }
-
-    /// The indeterminate sweep is what the bar shows: working, with no size to fill.
-    fn sweeping(&self) -> bool {
-        matches!(self.shown, Shown::Working(_))
-            && !matches!(self.step, Step::Downloading { total: Some(_), .. })
     }
 
     fn observe(&mut self, step: Step, cx: &mut Context<Self>) {
@@ -297,14 +276,12 @@ impl UpdateWindow {
                     .rounded_full()
                     .bg(c.accent);
                 let bar = if Motion::enabled() {
-                    // Phase from the clock, redrawn by the window's 100 ms poll (`tick`):
-                    // an endless `.repeat()` animation kept the display link running (§6.4).
-                    let t = (self.sweep_origin.elapsed().as_secs_f32()
-                        / motion::SWEEP.as_secs_f32())
-                        % 1.0;
-                    let t = Ease::InOut.apply(t);
-                    bar.left(relative(t * (1. + SWEEP_WIDTH) - SWEEP_WIDTH))
-                        .into_any_element()
+                    bar.with_animation(
+                        "update-sweep",
+                        Animation::new(motion::SWEEP).repeat(),
+                        |bar, t| bar.left(relative(t * (1. + SWEEP_WIDTH) - SWEEP_WIDTH)),
+                    )
+                    .into_any_element()
                 } else {
                     bar.left(relative((1. - SWEEP_WIDTH) / 2.))
                         .into_any_element()
@@ -461,6 +438,7 @@ impl Render for UpdateWindow {
 
 #[cfg(test)]
 mod tests {
+    use futures::{FutureExt as _, StreamExt as _};
     use gpui::{TestAppContext, WindowHandle};
 
     use super::*;
@@ -506,6 +484,19 @@ mod tests {
             (words.0.as_ref(), words.1.as_ref(), bar),
             ("Downloading Kil 9.9.9…", "1.5 MB of 3.0 MB", 0.5)
         );
+
+        let view = window.update(cx, |_, _, cx| cx.entity()).unwrap();
+        let mut changes = cx.notifications(&view);
+        progress.set(Step::Verifying {
+            version: "9.9.9".into(),
+        });
+        cx.executor().advance_clock(update::POLL);
+        cx.run_until_parked();
+        assert_eq!(headline(window, cx), "Verifying Kil 9.9.9…");
+        assert_eq!(changes.next().now_or_never(), Some(Some(())));
+        cx.executor().advance_clock(update::POLL);
+        cx.run_until_parked();
+        assert_eq!(changes.next().now_or_never(), None);
 
         cx.update(|cx| {
             show(

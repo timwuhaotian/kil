@@ -899,7 +899,8 @@ asks `main` what the latest release is, not GitHub's release API, because releas
   forward, and joins a background check already under way. The check's thread writes its step
   to a shared `Progress` (checking; downloading, with the bytes on disk and the size from the
   `Content-Length` curl dumps with `-D`; verifying), which the window reads every 100 ms while
-  it is working. A known size fills a bar, tweened between readings; otherwise a bar sweeps.
+  it is working. A known size fills a bar, tweened between readings; otherwise the bar sweeps
+  at the display's refresh rate, independent of the 100 ms poll. With motion off it stays centered.
   At the end it shows a mark and the outcome: **Restart Now** (Return) and **Later**, or **OK**.
   **Hide** closes it during the check, and the outcome opens it again. A background check
   opens nothing while it works or when there is nothing to install, but a ready release

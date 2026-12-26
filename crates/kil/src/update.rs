@@ -40,7 +40,6 @@ const FIRST_CHECK: Duration = Duration::from_secs(5);
 const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 /// A terminal stays open for days; one wakeup in hours keeps idle CPU at zero (A12).
 const CHECK_EVERY: Duration = Duration::from_hours(6);
-/// How often a download's size is read, and the update window redraws its bar.
 pub const POLL: Duration = Duration::from_millis(100);
 
 /// What a check is doing, for the update window to show.
