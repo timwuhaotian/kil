@@ -420,38 +420,51 @@ pub fn display(keys: &str) -> String {
 /// Drops every line in `[bindings]` that gives `command` its keys, so it runs on its default
 /// again. Only the lines naming that command are touched.
 pub fn clear_command(text: &str, command: Command) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_bindings = false;
-    for line in text.lines() {
-        let header = line.trim();
-        if header.starts_with('[') {
-            in_bindings = is_bindings_header(line);
-        }
-        let mine = parses(line).is_some_and(|(keys, name)| {
-            name == command.key()
-                || (name == "unbind" && command.all_default_keys().contains(&keys))
-        });
-        if !(in_bindings && mine) {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out
+    edit_command(text, command, None)
 }
 
 /// `text` with `command` running on `keys` and nowhere else: whatever the file said about it
 /// goes, and its default is unbound unless it is the key pressed.
 pub fn rebind(text: &str, command: Command, keys: &str) -> String {
-    let text = clear_command(text, command);
-    let defaults = command.all_default_keys();
-    if defaults.contains(&keys) {
-        return text;
+    edit_command(text, command, Some(keys))
+}
+
+fn same_keys(left: &str, right: &str) -> bool {
+    left == right || normalize(left).is_ok_and(|keys| normalize(right) == Ok(keys))
+}
+
+fn edit_command(text: &str, command: Command, keys: Option<&str>) -> String {
+    let mut defaults = command.all_default_keys();
+    let keys = keys.filter(|keys| !defaults.iter().any(|default| same_keys(default, keys)));
+    let name = command.key();
+    let mut out = String::with_capacity(text.len());
+    let mut in_bindings = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with('[') {
+            in_bindings = is_bindings_header(line);
+        }
+        if in_bindings && let Some((written, bound, _)) = parses(line) {
+            if bound == name && keys.is_none_or(|keys| !same_keys(&written, keys)) {
+                continue;
+            }
+            if keys.is_some() {
+                defaults.retain(|default| !same_keys(default, &written));
+            } else if bound == "unbind"
+                && defaults.iter().any(|default| same_keys(default, &written))
+            {
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
     }
-    let mut text = text;
-    for default in &defaults {
-        text = set_binding(&text, default, "unbind");
+    let Some(keys) = keys else {
+        return out;
+    };
+    for default in defaults {
+        out = set_binding(&out, default, "unbind");
     }
-    set_binding(&text, keys, &command.key())
+    set_binding(&out, keys, &name)
 }
 
 /// Binds `keys` to `name` in `[bindings]`: an existing line for those keys is replaced, else
@@ -465,11 +478,13 @@ pub fn set_binding(text: &str, keys: &str, name: &str) -> String {
         if header.starts_with('[') {
             in_bindings = is_bindings_header(line);
         }
-        if in_bindings && !found && parses(line).is_some_and(|(written, _)| written == keys) {
-            out.push_str(&assignment(keys, name));
-            if let Some(comment) = trailing_comment(line) {
-                out.push_str(comment);
-            }
+        if in_bindings
+            && !found
+            && let Some((written, _, comment)) = parses(line)
+            && same_keys(&written, keys)
+        {
+            out.push_str(&assignment(&written, name));
+            out.push_str(comment);
             found = true;
         } else {
             out.push_str(line);
@@ -491,7 +506,7 @@ pub fn set_binding(text: &str, keys: &str, name: &str) -> String {
 
 /// The line a `[bindings]` entry is written as.
 fn assignment(keys: &str, name: &str) -> String {
-    format!("\"{keys}\" = \"{name}\"")
+    format!("{} = {}", toml::Value::from(keys), toml::Value::from(name))
 }
 
 /// Whether `line` opens the `[bindings]` table; a trailing comment is ignored.
@@ -503,30 +518,11 @@ fn is_bindings_header(line: &str) -> bool {
         .is_some_and(|(name, _)| name.trim() == "bindings")
 }
 
-/// A `[bindings]` line as its keys and command name, when it is one. A trailing comment
-/// after the value is ignored.
-fn parses(line: &str) -> Option<(&str, &str)> {
-    let (keys, rest) = quoted(line.trim_start())?;
-    let rest = rest.trim_start().strip_prefix('=')?.trim_start();
-    let (name, _) = quoted(rest)?;
-    Some((keys, name))
-}
-
-/// A quoted TOML string as its contents and the rest after its closing quote.
-fn quoted(quoted: &str) -> Option<(&str, &str)> {
-    let quote = quoted.chars().next()?;
-    if quote != '"' && quote != '\'' {
-        return None;
-    }
-    quoted[quote.len_utf8()..].split_once(quote)
-}
-
-/// The `# …` tail after a `[bindings]` entry's value, or empty when it has none.
-fn trailing_comment(line: &str) -> Option<&str> {
-    let (_, rest) = quoted(line.trim_start())?;
-    let rest = rest.trim_start().strip_prefix('=')?.trim_start();
-    let (_, rest) = quoted(rest)?;
-    Some(rest.trim_end())
+fn parses(line: &str) -> Option<(String, String, &str)> {
+    let mut entry = toml::from_str::<BTreeMap<String, toml::Spanned<String>>>(line).ok()?;
+    let (keys, name) = entry.pop_first()?;
+    let comment = line.get(name.span().end..)?;
+    Some((keys, name.into_inner(), comment))
 }
 
 #[cfg(test)]
@@ -647,6 +643,24 @@ mod tests {
     }
 
     #[test]
+    fn set_binding_should_replace_escaped_keys_and_keep_their_comments() {
+        for (line, keys) in [
+            (r#""cmd-\\" = "unbind""#, "cmd-\\"),
+            (r#""cmd-\"" = "unbind""#, "cmd-\""),
+        ] {
+            let text = format!("[bindings]\n{line}  # note\n");
+            let edited = set_binding(&text, keys, "copy");
+            let edited = set_binding(&edited, keys, "paste");
+            let (table, errors) = resolve(Some(&edited));
+            assert_eq!(
+                (errors, command_for(&table, keys)),
+                (vec![], Some(Command::Paste))
+            );
+            assert!(edited.ends_with("  # note\n"), "{edited}");
+        }
+    }
+
+    #[test]
     fn set_binding_should_add_a_key_to_the_table() {
         assert_eq!(
             set_binding(
@@ -683,6 +697,62 @@ mod tests {
             clear_command(text, Command::ClearScrollback),
             "[bindings]\n\"cmd-y\" = \"copy\"\n"
         );
+    }
+
+    #[test]
+    fn rebind_should_round_trip_backslash_and_quotes_without_losing_other_bindings() {
+        let original = "[bindings]\n\"cmd-x\" = \"copy\"\n";
+        let mut text = original.to_owned();
+        for keys in ["cmd-\\", "cmd-\"", "cmd-'", "cmd-\\"] {
+            text = rebind(&text, Command::SplitDown, keys);
+            let (table, errors) = resolve(Some(&text));
+            assert!(errors.is_empty(), "{errors:?}: {text}");
+            assert_eq!(command_for(&table, keys), Some(Command::SplitDown));
+            assert_eq!(command_for(&table, "cmd-x"), Some(Command::Copy));
+            assert_eq!(clear_command(&text, Command::SplitDown), original);
+        }
+    }
+
+    #[test]
+    fn recording_the_same_escaped_key_should_keep_its_comment() {
+        let text = r#"[bindings]
+"cmd-\\" = "split_down"  # note
+"#;
+        let edited = rebind(text, Command::SplitDown, "cmd-\\");
+        assert!(edited.contains("\"split_down\"  # note\n"), "{edited}");
+    }
+
+    #[test]
+    fn rebind_should_leave_a_reassigned_default_with_its_new_command() {
+        let text = rebind(TEMPLATE, Command::SplitDown, "cmd-y");
+        let text = rebind(&text, Command::NewTab, "cmd-d");
+        let text = rebind(&text, Command::SplitDown, "cmd-b");
+        let (table, errors) = resolve(Some(&text));
+        assert!(errors.is_empty(), "{errors:?}: {text}");
+        assert_eq!(command_for(&table, "cmd-d"), Some(Command::NewTab));
+        assert_eq!(command_for(&table, "cmd-b"), Some(Command::SplitDown));
+        assert_eq!(command_for(&table, "cmd-y"), None);
+    }
+
+    #[test]
+    fn rebind_should_recognize_aliases_of_taken_and_unbound_keys() {
+        let text = "[bindings]\n'CMD-d' = 'new_tab' # mine\n'super-b' = 'unbind'\n";
+        let edited = rebind(text, Command::SplitDown, "cmd-b");
+        let (table, errors) = resolve(Some(&edited));
+        assert!(errors.is_empty(), "{errors:?}: {edited}");
+        assert_eq!(command_for(&table, "cmd-d"), Some(Command::NewTab));
+        assert_eq!(command_for(&table, "cmd-b"), Some(Command::SplitDown));
+        assert_eq!(
+            clear_command(&edited, Command::SplitDown),
+            "[bindings]\n'CMD-d' = 'new_tab' # mine\n"
+        );
+    }
+
+    #[test]
+    fn clearing_should_restore_a_default_unbound_by_an_alias() {
+        let text = "[bindings]\n'shift-cmd-d' = 'unbind'\n";
+        let cleared = clear_command(text, Command::SplitRight);
+        assert_eq!(resolve(Some(&cleared)), resolve(None));
     }
 
     #[test]

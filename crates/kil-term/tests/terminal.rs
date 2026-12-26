@@ -10,6 +10,14 @@ use kil_term::{
 };
 
 #[test]
+fn empty_input_should_not_block_later_input() {
+    let probe = start(&sh("read line; echo GOT:$line; read _"));
+    probe.session.write(Vec::new());
+    probe.session.write(b"hello\n".as_slice());
+    assert!(wait_for_text(&probe.session, "GOT:hello"));
+}
+
+#[test]
 fn cursor_position_query_should_be_answered_without_ui() {
     let script = "stty raw -echo; printf '\\033[6n'; r=$(dd bs=1 count=6 2>/dev/null); \
                   stty sane; printf 'GOT:%s' \"$r\" | tr -d '\\033'; exec /bin/sleep 600";

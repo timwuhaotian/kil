@@ -489,10 +489,14 @@ impl Session {
 
     /// Sends input bytes to the program.
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+        let bytes = bytes.into();
+        if bytes.is_empty() {
+            return;
+        }
         match &self.link {
-            Link::Local(io) => io.input(bytes.into()),
+            Link::Local(io) => io.input(bytes),
             Link::Remote(remote) => {
-                let bytes = bytes.into().into_owned();
+                let bytes = bytes.into_owned();
                 // A paste over the frame limit would trip it and hang the connection up,
                 // losing the paste: an oversized Input goes as several frames, which the
                 // server appends in order (DESIGN.md §14.4). The common case — a keystroke

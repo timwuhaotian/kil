@@ -232,9 +232,9 @@ opening the window. `kil --server <dir>` and `kil --remote` are internal (the se
 server, and the Agent on Edge bridge).
 
 **Rebinding is in the app.** **Settings ▸ Keyboard** lists every command and the keys it runs on.
-Click a shortcut, press the new one, and it is saved and applied at once — the old keys stop
-working, a key another command already has is refused by name, and **Reset** brings the default
-back.
+Click a shortcut and press the new one. Kil applies it immediately and tells you if another
+command already uses it. You can reuse the old shortcut for a different command. Changing or
+resetting the first command leaves that assignment alone.
 
 **`~/.config/kil/keymap.toml`** overrides any default, and is what the recorder writes. **Kil ▸
 Keyboard Shortcuts…** opens it, creating a commented template the first time. Unknown keys or

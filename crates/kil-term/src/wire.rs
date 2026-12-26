@@ -542,6 +542,46 @@ impl Get<'_> {
     }
 }
 
+const OUTPUT_FLOOR: usize = OUTPUT_CHUNK * 4;
+
+#[derive(Default)]
+pub(crate) struct Outbox {
+    buf: Vec<u8>,
+    sent: usize,
+}
+
+impl Outbox {
+    pub(crate) fn pending(&self) -> usize {
+        self.buf.len() - self.sent
+    }
+
+    pub(crate) fn for_append(&mut self) -> &mut Vec<u8> {
+        if self.sent >= OUTPUT_CHUNK && self.sent >= self.pending() {
+            self.buf.drain(..self.sent);
+            self.sent = 0;
+        }
+        &mut self.buf
+    }
+
+    pub(crate) fn flush(&mut self, stream: &mut impl Write) -> io::Result<()> {
+        while self.sent < self.buf.len() {
+            match stream.write(&self.buf[self.sent..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(written) => self.sent += written,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(err) => return Err(err),
+            }
+        }
+        self.buf.clear();
+        self.sent = 0;
+        if self.buf.capacity() > OUTPUT_FLOOR * 2 {
+            self.buf.shrink_to(OUTPUT_FLOOR);
+        }
+        Ok(())
+    }
+}
+
 /// Collects bytes from a non-blocking stream and cuts them into frames.
 #[derive(Default)]
 pub(crate) struct Inbox {
@@ -753,6 +793,36 @@ mod tests {
         encode_output(&mut direct, b"abc");
         Frame::Output(b"abc".to_vec()).encode(&mut framed);
         assert_eq!(direct, framed);
+    }
+
+    #[test]
+    fn partial_flushes_should_not_move_the_tail_of_a_large_paste() {
+        let (mut stream, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut out = Outbox::default();
+        let mut inbox = Inbox::default();
+        for byte in 0..64 {
+            Frame::Input(vec![byte; OUTPUT_CHUNK]).encode(out.for_append());
+        }
+        let end = out.buf.as_ptr_range().end;
+        for _ in 0..2 {
+            let pending = out.pending();
+            out.flush(&mut stream).unwrap();
+            assert!((1..pending).contains(&out.pending()));
+            assert_eq!(out.buf.as_ptr_range().end, end);
+            inbox.fill(&mut reader).unwrap();
+        }
+        out.flush(&mut inbox.buf).unwrap();
+        assert_eq!(out.pending(), 0);
+        assert!(out.buf.capacity() <= 256 << 10);
+        for byte in 0..64 {
+            assert_eq!(
+                inbox.next().unwrap(),
+                Some(Frame::Input(vec![byte; OUTPUT_CHUNK]))
+            );
+        }
+        assert_eq!(inbox.next().unwrap(), None);
     }
 
     #[test]

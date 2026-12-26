@@ -2,7 +2,7 @@
 //! attaching sessions, and the loop that feeds each session's mirror terminal.
 
 use std::{
-    io::{self, ErrorKind, Write},
+    io::{self, ErrorKind},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::{
@@ -27,7 +27,7 @@ use crate::{
     server,
     session::{GridSize, Session, SessionConfig, term_config},
     snapshot::Palette,
-    wire::{self, Frame, Inbox, MIN_PROTOCOL, PROTOCOL, SessionDesc, TabDesc},
+    wire::{self, Frame, Inbox, MIN_PROTOCOL, Outbox, PROTOCOL, SessionDesc, TabDesc},
 };
 
 /// How long a request to the server may take before it counts as gone.
@@ -411,7 +411,7 @@ fn mirror(
         parser: Processor::new(),
         notifications: crate::notify::Scanner::default(),
         inbox: Inbox::default(),
-        out: Vec::new(),
+        out: Outbox::default(),
         writable: false,
         rejoin,
     };
@@ -465,7 +465,7 @@ struct Feed {
     parser: Processor<StdSyncHandler>,
     notifications: crate::notify::Scanner,
     inbox: Inbox,
-    out: Vec<u8>,
+    out: Outbox,
     writable: bool,
     rejoin: Rejoin,
 }
@@ -523,7 +523,7 @@ impl Feed {
                 break;
             }
             self.writable = false;
-            if !self.out.is_empty() {
+            if self.out.pending() > 0 {
                 // What a rejoin queued goes out without waiting for the server to speak.
                 let _ = self.poller.notify();
             }
@@ -569,10 +569,10 @@ impl Feed {
             if readable && !self.incoming() {
                 return End::Server;
             }
-            if self.flush().is_err() {
+            if self.out.flush(&mut self.stream).is_err() {
                 return End::Server;
             }
-            let wants = !self.out.is_empty();
+            let wants = self.out.pending() > 0;
             if wants != self.writable {
                 self.writable = wants;
                 let mut interest = Event::readable(STREAM_TOKEN);
@@ -621,7 +621,7 @@ impl Feed {
         self.stream = stream;
         self.inbox = Inbox::default();
         // Whatever was half sent belongs to the old connection.
-        self.out.clear();
+        self.out = Outbox::default();
         self.parser = Processor::new();
         self.notifications = crate::notify::Scanner::default();
         // The state stream that follows is laid out for the server's grid: a blank terminal
@@ -636,10 +636,10 @@ impl Feed {
         if let Some(grid) = self.rejoin.size.filter(|grid| *grid != size) {
             self.term.lock().resize(grid);
             self.events.set_size(grid);
-            Frame::Resize(grid).encode(&mut self.out);
+            Frame::Resize(grid).encode(self.out.for_append());
         }
         if let Some(palette) = &self.rejoin.palette {
-            Frame::Palette(palette.clone()).encode(&mut self.out);
+            Frame::Palette(palette.clone()).encode(self.out.for_append());
         }
         true
     }
@@ -654,7 +654,7 @@ impl Feed {
                         Frame::Palette(palette) => self.rejoin.palette = Some(palette.clone()),
                         _ => {}
                     }
-                    frame.encode(&mut self.out);
+                    frame.encode(self.out.for_append());
                 }
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Disconnected) => return false,
@@ -704,28 +704,13 @@ impl Feed {
         open
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        let mut sent = 0;
-        while sent < self.out.len() {
-            match self.stream.write(&self.out[sent..]) {
-                Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                Ok(written) => sent += written,
-                Err(err) if err.kind() == ErrorKind::Interrupted => {}
-                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
-                Err(err) => return Err(err),
-            }
-        }
-        self.out.drain(..sent);
-        Ok(())
-    }
-
     fn flush_before_closing(&mut self) {
-        if self.out.is_empty() {
+        if self.out.pending() == 0 {
             return;
         }
         let _ = self.stream.set_nonblocking(false);
         let _ = self.stream.set_write_timeout(Some(FLUSH_ON_DROP));
-        let _ = self.flush();
+        let _ = self.out.flush(&mut self.stream);
     }
 }
 

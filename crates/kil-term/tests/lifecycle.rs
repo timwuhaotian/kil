@@ -72,11 +72,11 @@ fn close_should_reap_idle_shell_quickly() {
 fn close_should_leave_hup_ignoring_background_job_running_under_launchd() {
     let marker = std::env::temp_dir().join(format!("kil-bg-{}", std::process::id()));
     let script = format!(
-        "(trap '' HUP; exec /bin/sleep 600) & echo $! > '{}'; exec /bin/sleep 600",
+        "(trap '' HUP; exec /bin/sleep 600) & echo $! > '{}'; echo READY; exec /bin/sleep 600",
         marker.display()
     );
     let probe = start(&sh(&script));
-    assert!(wait_until(Duration::from_secs(5), || marker.exists()));
+    assert!(wait_for_text(&probe.session, "READY"));
     let job = std::fs::read_to_string(&marker)
         .unwrap()
         .trim()

@@ -1200,7 +1200,13 @@ impl Workspace {
         // In the order the tabs place them.
         let mut saved_groups: Vec<GroupId> = Vec::new();
         for tab in &self.tabs {
+            let mut focused = 0;
+            let mut index = 0;
             let root = tab.tree.shape().map(&mut |pane: &Entity<TerminalPane>| {
+                if *pane == tab.focused {
+                    focused = index;
+                }
+                index += 1;
                 pane.update(cx, |pane, _| {
                     if screens_due {
                         screens.extend(pane.take_screen());
@@ -1221,12 +1227,7 @@ impl Workspace {
                 name: tab.name.as_ref().map(ToString::to_string),
                 pinned: tab.pinned,
                 group,
-                focused: tab
-                    .tree
-                    .leaves()
-                    .iter()
-                    .position(|&pane| *pane == tab.focused)
-                    .unwrap_or(0),
+                focused,
                 root,
             });
         }
@@ -1866,11 +1867,7 @@ impl Workspace {
     fn go_to_pane(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         cx.activate(true);
         let found = self.tabs.iter().enumerate().find_map(|(index, tab)| {
-            let pane = tab
-                .tree
-                .leaves()
-                .into_iter()
-                .find(|pane| pane.read(cx).id() == id)?;
+            let pane = tab.tree.find_live(|pane| pane.read(cx).id() == id)?;
             Some((index, pane.clone()))
         });
         if let Some((index, pane)) = found {
@@ -2259,6 +2256,8 @@ impl Workspace {
                 if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.tree.contains(pane)) {
                     tab.focused = pane.clone();
                     cx.notify();
+                } else if pane.focus_handle(cx).is_focused(window) {
+                    self.focus_active(window, cx);
                 }
             }
             PaneEvent::Closed => self.remove_pane(pane, window, cx),
@@ -2301,12 +2300,7 @@ impl Workspace {
             Close::Animating => {
                 let tab = &mut self.tabs[index];
                 if &tab.focused == pane
-                    && let Some(next) = tab
-                        .tree
-                        .leaves()
-                        .into_iter()
-                        .find(|leaf| *leaf != pane)
-                        .cloned()
+                    && let Some(next) = tab.tree.find_live(|_| true).cloned()
                 {
                     tab.focused = next;
                     if index == self.active {
@@ -5918,6 +5912,39 @@ mod tests {
     }
 
     #[gpui::test]
+    fn closing_panes_in_succession_should_focus_the_survivor(cx: &mut TestAppContext) {
+        let (workspace, cx) = workspace(cx);
+        cx.dispatch_action(SplitRight);
+        cx.dispatch_action(SplitRight);
+        workspace.update_in(cx, |this, window, cx| {
+            let last = this.tabs[0].focused.clone();
+            this.focus_toward(Direction::Left, window, cx);
+            this.focus_toward(Direction::Left, window, cx);
+            this.close_pane(&ClosePane, window, cx);
+            this.close_pane(&ClosePane, window, cx);
+            assert_eq!(this.tabs[0].focused, last);
+            assert!(last.focus_handle(cx).is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn a_closing_pane_should_not_regain_focus(cx: &mut TestAppContext) {
+        let (workspace, cx) = workspace(cx);
+        cx.dispatch_action(SplitRight);
+        workspace.update_in(cx, |this, window, cx| {
+            let closing = this.tabs[0].focused.clone();
+            let id = closing.read(cx).id().to_owned();
+            this.remove_pane(&closing, window, cx);
+            this.go_to_pane(&id, window, cx);
+            assert_ne!(this.tabs[0].focused, closing);
+            window.focus(&closing.focus_handle(cx));
+            this.on_pane_event(&closing, &PaneEvent::Focused, window, cx);
+            assert_ne!(this.tabs[0].focused, closing);
+            assert!(this.tabs[0].focused.focus_handle(cx).is_focused(window));
+        });
+    }
+
+    #[gpui::test]
     fn panes_should_share_a_tab_evenly_again_after_a_pane_closes(cx: &mut TestAppContext) {
         let (workspace, cx) = workspace(cx);
         cx.dispatch_action(SplitRight);
@@ -6915,6 +6942,26 @@ mod tests {
             assert_eq!(tab.focused, *leaves[2]);
             assert!(!tab.tree.is_animating(Instant::now()));
         });
+    }
+
+    #[gpui::test]
+    fn quitting_during_a_close_should_save_focus_among_surviving_panes(cx: &mut TestAppContext) {
+        let dir = scratch_dir("close-focus");
+        let (workspace, cx) = workspace_saving_to(Some(Store::at(dir.clone())), cx);
+        cx.dispatch_action(SplitRight);
+        cx.dispatch_action(SplitRight);
+        cx.dispatch_action(FocusLeft);
+        let middle =
+            workspace.read_with(cx, |this, cx| this.tabs[0].focused.read(cx).id().to_owned());
+        cx.dispatch_action(FocusLeft);
+        workspace.update_in(cx, |this, window, cx| {
+            this.close_pane(&ClosePane, window, cx);
+            this.quit(&Quit, window, cx);
+        });
+        cx.run_until_parked();
+        let tab = saved_layout(&dir).tabs.remove(0);
+        let tree = PaneTree::from_shape(tab.root.map(&mut |pane| pane.id));
+        assert_eq!(tree.leaves()[tab.focused], &middle);
     }
 
     #[gpui::test]

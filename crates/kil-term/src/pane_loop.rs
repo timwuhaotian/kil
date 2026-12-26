@@ -34,7 +34,7 @@ use crate::{
     session::{GridSize, RemoteState},
     snapshot::{Palette, Rgba},
     state,
-    wire::{self, Frame, Inbox, OUTPUT_CHUNK},
+    wire::{self, Frame, Inbox, OUTPUT_CHUNK, Outbox},
 };
 
 /// Poller key of the attached clients. They share one key: on an event every
@@ -63,9 +63,6 @@ const FLUSH_ON_EXIT: Duration = Duration::from_millis(200);
 /// Room left on top of a client's whole state when it attaches: the ≤64 KiB Output frames
 /// carry headers, and a phone is sent the palette right after.
 const ATTACH_MARGIN: usize = OUTPUT_CHUNK;
-/// Capacity a client's output Vec shrinks back to after a state stream has been flushed:
-/// four output chunks, more than one read pass can queue.
-const OUTPUT_FLOOR: usize = OUTPUT_CHUNK * 4;
 
 pub(crate) enum Command {
     Input(Cow<'static, [u8]>),
@@ -413,6 +410,10 @@ impl PaneLoop {
 
     fn write(&mut self) -> io::Result<()> {
         while let Some(front) = self.writes.front() {
+            if front.is_empty() {
+                self.writes.pop_front();
+                continue;
+            }
             match self.pty.master().write(&front[self.writing..]) {
                 Ok(0) => break,
                 Ok(written) => {
@@ -480,7 +481,7 @@ impl PaneLoop {
         let mut client = Client::new(stream, remote);
         // One allocation for the whole state: the ≤64 KiB Output frames would otherwise
         // double the Vec six or seven times on the way to a few megabytes.
-        client.out.reserve(bytes.len() + ATTACH_MARGIN);
+        client.out.for_append().reserve(bytes.len() + ATTACH_MARGIN);
         client.queue_output(&bytes);
         // A whole scrollback can be megabytes: what the client starts with is not falling
         // behind, so only the output after it counts toward the high-water mark.
@@ -621,8 +622,7 @@ struct Client {
     remote: bool,
     /// When it last took output, or had none waiting.
     progress: Instant,
-    out: Vec<u8>,
-    sent: usize,
+    out: Outbox,
     /// Bytes of the state it was attached with that it has yet to take: not a backlog.
     grace: usize,
     registered: bool,
@@ -636,8 +636,7 @@ impl Client {
             inbox: Inbox::default(),
             remote,
             progress: Instant::now(),
-            out: Vec::new(),
-            sent: 0,
+            out: Outbox::default(),
             grace: 0,
             registered: false,
             writable: false,
@@ -645,7 +644,7 @@ impl Client {
     }
 
     fn pending(&self) -> usize {
-        self.out.len() - self.sent
+        self.out.pending()
     }
 
     /// Live output waiting: what is pending beyond the rest of the attach state.
@@ -654,21 +653,21 @@ impl Client {
     }
 
     fn queue(&mut self, frame: &Frame) {
-        self.waiting();
-        frame.encode(&mut self.out);
+        frame.encode(self.output_buffer());
     }
 
     /// Output starts waiting now, if none was: the stall clock runs from here.
-    fn waiting(&mut self) {
+    fn output_buffer(&mut self) -> &mut Vec<u8> {
         if self.pending() == 0 {
             self.progress = Instant::now();
         }
+        self.out.for_append()
     }
 
     fn queue_output(&mut self, bytes: &[u8]) {
-        self.waiting();
+        let out = self.output_buffer();
         for chunk in bytes.chunks(OUTPUT_CHUNK) {
-            wire::encode_output(&mut self.out, chunk);
+            wire::encode_output(out, chunk);
         }
     }
 
@@ -715,29 +714,14 @@ impl Client {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        while self.sent < self.out.len() {
-            match self.stream.write(&self.out[self.sent..]) {
-                Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                Ok(written) => {
-                    self.sent += written;
-                    self.grace = self.grace.saturating_sub(written);
-                    self.progress = Instant::now();
-                }
-                Err(err) if err.kind() == ErrorKind::Interrupted => {}
-                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
-                Err(err) => return Err(err),
-            }
+        let pending = self.pending();
+        let result = self.out.flush(&mut self.stream);
+        let written = pending - self.pending();
+        if written > 0 {
+            self.grace = self.grace.saturating_sub(written);
+            self.progress = Instant::now();
         }
-        if self.sent == self.out.len() {
-            self.out.clear();
-            self.sent = 0;
-            // An attach leaves its whole state's capacity behind for the session's life;
-            // a client that keeps up carries at most one read pass in it (DESIGN.md §14.4).
-            if self.out.capacity() > OUTPUT_FLOOR * 2 {
-                self.out.shrink_to(OUTPUT_FLOOR);
-            }
-        }
-        Ok(())
+        result
     }
 }
 
@@ -850,6 +834,36 @@ mod tests {
             line += 1;
         }
         text
+    }
+
+    #[test]
+    fn partial_flushes_should_bound_storage_for_a_steady_backlog() {
+        let (stream, mut reader) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut client = Client::new(stream, false);
+        let mut inbox = Inbox::default();
+        for byte in 0..16 {
+            client.queue_output(&vec![byte; OUTPUT_CHUNK]);
+        }
+        client.grace = client.pending();
+        let mut received = 0_u8;
+        while received < 128 {
+            let pending = client.pending();
+            client.flush().unwrap();
+            assert!((1..pending).contains(&client.pending()));
+            inbox.fill(&mut reader).unwrap();
+            while let Some((kind, bytes)) = inbox.next_raw().unwrap() {
+                assert_eq!(kind, wire::OUTPUT);
+                assert_eq!(bytes.len(), OUTPUT_CHUNK);
+                assert!(bytes.iter().all(|&b| b == received));
+                client.queue_output(&vec![received + 16; OUTPUT_CHUNK]);
+                received += 1;
+            }
+        }
+        let retained = client.out.for_append().capacity();
+        assert!(retained <= 4 << 20, "{retained} bytes retained");
+        assert_eq!(client.backlog(), client.pending());
     }
 
     #[test]

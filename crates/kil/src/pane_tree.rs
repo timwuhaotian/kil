@@ -208,24 +208,11 @@ impl<T: Clone + PartialEq> PaneTree<T> {
 
     /// Starts closing `target`: its share animates to zero (DESIGN.md §7).
     pub fn close(&mut self, target: &T, now: Instant) -> Close {
-        if matches!(&self.root, Node::Leaf(leaf) if leaf == target) {
-            return Close::LastLeaf;
+        let result = close_leaf(&mut self.root, target, now);
+        if result == Close::Animating {
+            equalize(&mut self.root, now);
         }
-        let Some(split) = parent_of_mut(&mut self.root, target) else {
-            return Close::NotFound;
-        };
-        let (side, to) = if matches!(&split.first, Node::Leaf(leaf) if leaf == target) {
-            (Side::First, 0.)
-        } else {
-            (Side::Second, 1.)
-        };
-        split.closing = Some(side);
-        split
-            .ratio
-            .retarget(to, motion::CLOSE_PANE, Ease::InOut, now);
-        // Same as a split: the panes that survive share the tab evenly.
-        equalize(&mut self.root, now);
-        Close::Animating
+        result
     }
 
     /// Collapses splits whose closing animation ended; returns the removed leaves.
@@ -243,7 +230,9 @@ impl<T: Clone + PartialEq> PaneTree<T> {
 
     /// Sets a split's ratio directly (divider drag), clamped away from the edges.
     pub fn set_ratio(&mut self, id: SplitId, ratio: f32) {
-        if let Some(split) = find_split_mut(&mut self.root, id) {
+        if let Some(split) = find_split_mut(&mut self.root, id)
+            && split.closing.is_none()
+        {
             split.ratio.set(ratio.clamp(MIN_RATIO, 1. - MIN_RATIO));
         }
     }
@@ -260,8 +249,12 @@ impl<T: Clone + PartialEq> PaneTree<T> {
         leaves
     }
 
+    pub fn find_live(&self, predicate: impl Fn(&T) -> bool) -> Option<&T> {
+        find_live(&self.root, &predicate)
+    }
+
     pub fn contains(&self, target: &T) -> bool {
-        self.leaves().into_iter().any(|leaf| leaf == target)
+        self.find_live(|leaf| leaf == target).is_some()
     }
 
     /// Leaf rectangles using each split's *target* ratio: where things are going, which is
@@ -366,28 +359,45 @@ fn find_leaf_mut<'a, T: PartialEq>(node: &'a mut Node<T>, target: &T) -> Option<
     }
 }
 
-fn parent_of_mut<'a, T: PartialEq>(node: &'a mut Node<T>, target: &T) -> Option<&'a mut Split<T>> {
-    let Node::Split(split) = node else {
-        return None;
-    };
-    let is_child = |child: &Node<T>| matches!(child, Node::Leaf(leaf) if leaf == target);
-    if is_child(&split.first) || is_child(&split.second) {
-        return Some(split);
-    }
-    if contains_leaf(&split.first, target) {
-        parent_of_mut(&mut split.first, target)
-    } else {
-        parent_of_mut(&mut split.second, target)
+fn find_live<'a, T>(node: &'a Node<T>, predicate: &impl Fn(&T) -> bool) -> Option<&'a T> {
+    match node {
+        Node::Leaf(leaf) => predicate(leaf).then_some(leaf),
+        Node::Split(split) => match split.closing {
+            Some(Side::First) => find_live(&split.second, predicate),
+            Some(Side::Second) => find_live(&split.first, predicate),
+            None => {
+                find_live(&split.first, predicate).or_else(|| find_live(&split.second, predicate))
+            }
+        },
     }
 }
 
-fn contains_leaf<T: PartialEq>(node: &Node<T>, target: &T) -> bool {
-    match node {
-        Node::Leaf(leaf) => leaf == target,
-        Node::Split(split) => {
-            contains_leaf(&split.first, target) || contains_leaf(&split.second, target)
+fn close_leaf<T: PartialEq>(node: &mut Node<T>, target: &T, now: Instant) -> Close {
+    let split = match node {
+        Node::Leaf(leaf) if leaf == target => return Close::LastLeaf,
+        Node::Leaf(_) => return Close::NotFound,
+        Node::Split(split) => split,
+    };
+    for (side, child, to) in [
+        (Side::First, &mut split.first, 0.),
+        (Side::Second, &mut split.second, 1.),
+    ] {
+        if split.closing == Some(side) {
+            continue;
+        }
+        match close_leaf(child, target, now) {
+            Close::NotFound => {}
+            Close::LastLeaf if split.closing.is_none() => {
+                split.closing = Some(side);
+                split
+                    .ratio
+                    .retarget(to, motion::CLOSE_PANE, Ease::InOut, now);
+                return Close::Animating;
+            }
+            result => return result,
         }
     }
+    Close::NotFound
 }
 
 fn find_split_mut<T>(node: &mut Node<T>, id: SplitId) -> Option<&mut Split<T>> {
@@ -632,6 +642,40 @@ mod tests {
     }
 
     #[test]
+    fn closing_both_siblings_should_remove_their_whole_branch() {
+        let mut tree = three_panes();
+        let now = Instant::now();
+        assert_eq!(tree.close(&2, now), Close::Animating);
+        assert_eq!(tree.close(&3, now), Close::Animating);
+        assert_eq!(tree.shape(), Shape::Leaf(&1));
+        assert_eq!(tree.close(&3, now), Close::NotFound);
+        let mut removed = tree.collapse_finished(now + motion::CLOSE_PANE);
+        removed.sort_unstable();
+        assert_eq!((removed, tree.leaves()), (vec![2, 3], vec![&1]));
+    }
+
+    #[test]
+    fn closing_the_last_live_pane_should_close_the_tab_during_animation() {
+        let mut tree = three_panes();
+        let now = Instant::now();
+        tree.close(&1, now);
+        tree.close(&3, now);
+        assert_eq!(tree.close(&2, now), Close::LastLeaf);
+    }
+
+    #[test]
+    fn closing_a_pane_twice_should_not_restart_its_animation() {
+        let mut tree = three_panes();
+        let now = Instant::now();
+        tree.close(&2, now);
+        assert_eq!(
+            tree.close(&2, now + motion::CLOSE_PANE / 2),
+            Close::NotFound
+        );
+        assert_eq!(tree.collapse_finished(now + motion::CLOSE_PANE), [2]);
+    }
+
+    #[test]
     fn collapse_finished_should_remove_closed_leaf_after_animation() {
         let mut tree = three_panes();
         let now = Instant::now();
@@ -646,6 +690,14 @@ mod tests {
         let now = Instant::now();
         tree.close(&2, now);
         assert_eq!(tree.collapse_finished(now), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn dragging_a_closing_divider_should_not_make_the_pane_focusable() {
+        let mut tree = three_panes();
+        tree.close(&2, Instant::now());
+        tree.set_ratio(SplitId(1), 0.5);
+        assert_eq!(tree.neighbor(&3, Direction::Up), None);
     }
 
     #[test]

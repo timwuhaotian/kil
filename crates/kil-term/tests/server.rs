@@ -787,6 +787,18 @@ fn an_attach_should_take_a_scrollback_bigger_than_the_high_water_mark() {
 }
 
 #[test]
+fn an_empty_input_frame_should_not_block_later_input() {
+    let (dir, client) = server("empty");
+    let session = spawn(&client, "a-1", &sh("read line; echo GOT:$line; read _"));
+    let (mut phone, _frames) = raw_attach(&dir, "a-1", true);
+    phone.write_all(&frame(6, &[])).unwrap();
+    phone.write_all(&frame(6, b"hello\n")).unwrap();
+    let received = wait_for_text(&session, "GOT:hello");
+    client.stop_all().unwrap();
+    assert!(received);
+}
+
+#[test]
 fn a_paste_bigger_than_a_frame_should_arrive_whole() {
     // A paste past the wire's frame limit goes up as several Input frames, which the server
     // appends in order: as one frame it would trip the limit, drop the connection and lose
@@ -898,6 +910,20 @@ fn dropping_server(dir: &std::path::Path) -> mpsc::Receiver<(usize, u8, Vec<u8>)
         }
     });
     rx
+}
+
+#[test]
+fn a_mirror_should_not_send_empty_input_to_an_older_server() {
+    let dir = std::env::temp_dir().join(format!("kil-srv-{}-empty-mirror", std::process::id()));
+    let frames = dropping_server(&dir);
+    let client = Client::connect(&dir).unwrap();
+    let session = attach(&client, "a-1");
+    session.write(Vec::new());
+    session.write(b"hello".as_slice());
+    assert_eq!(
+        frames.recv_timeout(Duration::from_secs(5)).unwrap(),
+        (1, 6, b"hello".to_vec())
+    );
 }
 
 #[test]

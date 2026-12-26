@@ -6,6 +6,16 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
 
 ## Unreleased
 
+- **An empty paste no longer blocks typing.** Kil ignores empty input both locally and when
+  sending to a session server, including one still running from an earlier release.
+- **Close split panes in quick succession** without leaving an unresponsive pane behind.
+  Quitting during a close animation now restores focus to the right pane on relaunch.
+- **Keyboard shortcuts survive edits.** Recording a backslash or quote no longer invalidates
+  `keymap.toml`. Changing a command again leaves its old shortcut alone if you've reassigned it.
+- **Less copying and lower memory use.** Large pastes no longer move all remaining text on each
+  partial write. A client reading a steady stream of output no longer makes the server keep
+  everything it has already sent.
+
 ## 0.2.1 — 2026-12-20
 
 - **Group headers stand out.** A tab group's header in the sidebar was set smaller and dimmer
