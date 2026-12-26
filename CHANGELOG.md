@@ -6,6 +6,11 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
 
 ## Unreleased
 
+## 0.2.3 — 2026-12-26
+
+- **Smoother update progress.** The bar now moves at your display’s refresh rate while Kil
+  checks for updates, downloads a file of unknown size, or verifies the update.
+
 ## 0.2.2 — 2026-12-26
 
 - **An empty paste no longer blocks typing.** Kil ignores empty input both locally and when
