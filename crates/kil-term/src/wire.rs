@@ -518,14 +518,6 @@ impl Get<'_> {
         })
     }
 
-    /// `None` once the bytes run out: a peer from before the trailing fields sends fewer.
-    fn opt<T>(&mut self, read: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<Option<T>> {
-        if self.0.is_empty() {
-            return Ok(None);
-        }
-        read(self).map(Some)
-    }
-
     /// A tab list, trying the newer shape (with each tab's `job` and notice) first
     /// and falling back to the old base-only shape when that does not consume the frame
     /// exactly: a server from before the extras sends no tail at all, and its next tab's
@@ -1042,7 +1034,7 @@ mod tests {
         assert!(legacy.len() < full.len(), "legacy omits the extras");
         let mut get = Get(&legacy[5..]);
         let decoded = get.tabs_from(false).unwrap();
-        assert!(get.0.is_empty());
+        assert!(get.0.is_empty(), "the whole legacy frame was consumed");
         assert_eq!(decoded[0].title, tabs[0].title);
         assert_eq!(decoded[0].session, tabs[0].session);
         assert_eq!(decoded[0].status, tabs[0].status);
@@ -1052,7 +1044,7 @@ mod tests {
         };
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].title, tabs[0].title);
-        assert!(back[0].job.is_empty());
+        assert_eq!(back[0].job, "");
     }
 
     /// A `str` on the wire: `u32` byte length, then the bytes.
