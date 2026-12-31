@@ -6,6 +6,34 @@ versions below are how we track releases, and match `Cargo.toml` and the app's I
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-31
+
+- **Kil Mobile: several phones, several desktops.** Pairing is now a per-device registry
+  (up to 8 devices, up to 4 unspent one-time codes): each phone pairs with its own QR and
+  stays paired until revoked, and a v=1 pairing file migrates without rotating the
+  certificate. The Settings ▸ Kil Mobile panel (was Agent on Edge) lists every device with
+  when it paired and was last seen, with a **Revoke** button each; **Add device** mints a new
+  one-time QR on the same certificate and port without disturbing the paired phones;
+  **Reset pairing** still revokes every phone and rotates the certificate, code and port.
+  The QR also carries the Mac's name (`&name=`), and phones pair with `KIL4 <code> <name>`
+  and reconnect with `KIL3 <id>`.
+- **Open a new tab from the phone.** A phone can ask the desktop to adopt a session it
+  spawned: Kil opens it in a new tab, or splits the active tab right or down, and the new tab
+  appears in the sidebar like any desktop tab.
+- **Richer tab info for the phone.** Published tabs now carry the focused pane's foreground
+  `job` and the tab's last notice (class done/error/blocked, title, body, time), and the
+  session roster carries each session's `job`. Against an older session server (one that
+  does not answer `PendingAdopts`) the app publishes its tabs in the old base-only shape,
+  so every tab still syncs instead of the server misreading one tab's extras as the next
+  tab's start.
+- **Safer remote sessions.** A paired phone can no longer stop every desktop job (`StopAll`
+  is refused for remote connections), and ending a session from the phone now sends a clean
+  exit to every attached client so the desktop closes the tab instead of showing a failed
+  pane.
+- **Safer `config.toml`.** `~/.config/kil/config.toml` is kept owner-only (`0600`), since it
+  can hold the Cloudflare Tunnel token: it is tightened on load if it was looser, and after
+  every write.
+
 ## 0.2.4 — 2026-12-27
 
 - **New Tab in Group.** A tab group's right-click menu now opens a new tab at the end of the

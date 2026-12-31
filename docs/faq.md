@@ -36,13 +36,13 @@ Apple silicon Macs running macOS 14 or later; it is tested on macOS 27. There is
 
 Download `Kil-arm64.dmg` from `releases/`, drag Kil to Applications, and verify with `shasum -a 256 -c Kil-arm64.dmg.sha256`. Kil then updates itself: it checks at launch and every 6 hours, verifies checksum, Developer ID signature, and Apple notarization, and asks before restarting, with jobs surviving the update.
 
-## How does the iPhone remote (Agent on Edge) work?
+## How does the iPhone remote (Kil Mobile) work?
 
-Settings ▸ Agent on Edge shows a QR code that pairs an iPhone to the same session server through a TLS tunnel, so the phone's panes are the desk's panes. Ticking Public internet runs your own outbound Cloudflare Tunnel, on your account and domain — hostname and token in Settings ▸ Agent on Edge or `config.toml` (no router setup; the pinned TLS rides inside, so Cloudflare relays ciphertext only, and the QR also carries the LAN address for at home) — and the tab row shows a phone badge that turns solid while the phone types.
+Settings ▸ Kil Mobile shows a QR code that pairs an iPhone to the same session server through a TLS tunnel, so the phone's panes are the desk's panes. A Mac can pair several phones and a phone several Macs: **Add device** mints a fresh one-time QR without disturbing the phones already paired, **Revoke** cuts one off, and **Reset pairing** revokes every phone and rotates the certificate and code. From the phone you can open a new terminal on the Mac, and it appears in the sidebar like any desktop tab. Ticking Public internet runs your own outbound Cloudflare Tunnel, on your account and domain — hostname and token in Settings ▸ Kil Mobile or `config.toml` (no router setup; the pinned TLS rides inside, so Cloudflare relays ciphertext only, and the QR also carries the LAN address for at home) — and the tab row shows a phone badge that turns solid while the phone types.
 
 ## Where are Kil's config files?
 
-Keys live in `~/.config/kil/keymap.toml` (Kil ▸ Keyboard Shortcuts… opens it) and settings in `~/.config/kil/config.toml` (`$XDG_CONFIG_HOME` respected), covering theme, font, scrollback lines (default 10,000), sidebar opacity, auto-update, and the Cloudflare Tunnel hostname/token for public Agent on Edge. Saved layout and screens sit under `~/Library/Application Support/kil/`.
+Keys live in `~/.config/kil/keymap.toml` (Kil ▸ Keyboard Shortcuts… opens it) and settings in `~/.config/kil/config.toml` (`$XDG_CONFIG_HOME` respected), covering theme, font, scrollback lines (default 10,000), sidebar opacity, auto-update, and the Cloudflare Tunnel hostname/token for public Kil Mobile. `config.toml` is kept owner-only (`0600`), since it can hold the tunnel token. Saved layout and screens sit under `~/Library/Application Support/kil/`.
 
 ## How does Kil compare to tmux?
 

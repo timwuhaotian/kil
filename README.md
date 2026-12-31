@@ -61,28 +61,32 @@ owns every process, PID and file descriptor it creates.
   The next launch goes back on the same processes, with the full screen, scrollback and input
   modes. **Kil ▸ Quit and Stop All Jobs** ends everything, and **Kil ▸ Restart** ends it and
   opens Kil again.
-- **Remote panes for Agent on Edge.** Settings ▸ Agent on Edge shows a QR code that pairs an
+- **Remote panes for Kil Mobile.** Settings ▸ Kil Mobile shows a QR code that pairs an
   iPhone to the same session server through a TLS tunnel, so the panes on the phone are the
   panes on the desk; `kil --remote` does the same from a terminal, and the standalone
-  `kil-remote` binary without starting the server.
+  `kil-remote` binary without starting the server. A phone can hold several desktops (one
+  profile per host) and a desktop several phones: each phone pairs with its own one-time QR.
 
-  The pairing code never expires — the first phone spends it and its device key reconnects
-  after Kil or the bridge restarts, without scanning again. The Mac stores only the key's
-  verifier; reconnects answer a certificate-bound challenge instead of sending the key.
-  **Reset pairing** explicitly revokes the phone and makes a fresh certificate and code. The
-  bridge belongs to Kil rather than to the panel, so closing Settings leaves it up, and its
-  enabled/public switches are restored on launch. Ticking Public internet runs your own
-  Cloudflare Tunnel — on your Cloudflare account and domain, its hostname and token set in
-  Settings ▸ Agent on Edge (or `tunnel_hostname` / `tunnel_token` in `config.toml`) — and
-  prints a QR that works from anywhere; `cloudflared` dials out, so no router setup, the
-  pinned TLS rides inside the tunnel, so Cloudflare relays ciphertext only, the QR also
-  carries the LAN address for at home, and the tunnel closes when the bridge stops.
+  Pairing never expires on its own — the phone scans the QR once, and its device key
+  reconnects after Kil or the bridge restarts, without scanning again. **Add device** mints a
+  new QR for another phone without disturbing the ones already paired; **Revoke** cuts one
+  phone off; **Reset pairing** revokes every phone and makes a fresh certificate and code.
+  The Mac stores only each key's verifier; reconnects answer a certificate-bound challenge
+  instead of sending the key. The bridge belongs to Kil rather than to the panel, so closing
+  Settings leaves it up, and its enabled/public switches are restored on launch. Ticking Public
+  internet runs your own Cloudflare Tunnel — on your Cloudflare account and domain, its
+  hostname and token set in Settings ▸ Kil Mobile (or `tunnel_hostname` / `tunnel_token` in
+  `config.toml`) — and prints a QR that works from anywhere; `cloudflared` dials out, so no
+  router setup, the pinned TLS rides inside the tunnel, so Cloudflare relays ciphertext only,
+  the QR also carries the LAN address for at home, and the tunnel closes when the bridge stops.
 
-  While a phone is attached, its tab's row in the sidebar is outlined in the theme's accent and
-  carries a small phone badge; when the phone types, both turn solid — driving, not just
-  watching — and the pane stays fully usable either way. The phone follows the window's theme
-  and pane size as they change. A session server started by an older Kil marks no pane: the panel
-  says so, and **Kil ▸ Restart** brings up the new server.
+  From the phone you can also open a new terminal on the Mac: Kil adopts the session as a new
+  tab (or a split of the active tab) and it appears in the sidebar like any desktop tab. While a
+  phone is attached, its tab's row in the sidebar is outlined in the theme's accent and carries
+  a small phone badge; when the phone types, both turn solid — driving, not just watching — and
+  the pane stays fully usable either way. The phone follows the window's theme and pane size as
+  they change. A session server started by an older Kil marks no pane: the panel says so, and
+  **Kil ▸ Restart** brings up the new server.
 - **Comes back after a restart, too.** The layout, each pane's directory and the window frame
   are saved within 2 s of a change, and each pane's screen and scrollback every 30 s while it
   prints, and at once when you quit. After a logout or a reboot, the processes themselves are
@@ -230,7 +234,7 @@ OSC 8 hyperlink — to open it in the default browser.
 **Command line.** `kil` opens the window. `kil --help` (`-h`) and `kil --version` (`-V`)
 print help and the version; any other argument is rejected with exit code 2 instead of
 opening the window. `kil --server <dir>` and `kil --remote` are internal (the session
-server, and the Agent on Edge bridge).
+server, and the Kil Mobile bridge).
 
 **Rebinding is in the app.** **Settings ▸ Keyboard** lists every command and the keys it runs on.
 Click a shortcut and press the new one. Kil applies it immediately and tells you if another
@@ -261,11 +265,13 @@ option_as_meta = true
 cursor_blink = true
 sidebar_opacity = 0.6            # 0–1; leave out for the theme's own
 auto_update = true               # check, download and install updates when Kil quits
-tunnel_hostname = "kil.example.com"  # your Cloudflare Tunnel, for public Agent on Edge
+tunnel_hostname = "kil.example.com"  # your Cloudflare Tunnel, for public Kil Mobile
 tunnel_token = "…"               # its token, from Cloudflare Zero Trust
-remote_enabled = false             # restore the Agent on Edge bridge on launch
+remote_enabled = false             # restore the Kil Mobile bridge on launch
 remote_public = false              # restore its Cloudflare Tunnel too
 ```
+
+`config.toml` is kept owner-only (`0600`), since it can hold the tunnel token.
 
 **`~/Library/Application Support/kil/`** holds what Kil reopens: `session.toml` (layout),
 `panes/` (saved screens) and the session server's socket, lock and log. To start the next

@@ -2,7 +2,7 @@
 //! so they outlive the app that shows them.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions, Permissions},
     io::{self, ErrorKind},
     os::{
@@ -30,7 +30,7 @@ use crate::{
     reaper,
     session::{Session, SessionConfig},
     spawn, sys,
-    wire::{self, Frame, MIN_PROTOCOL, PROTOCOL, SessionDesc, TabDesc},
+    wire::{self, AdoptRequest, Frame, MIN_PROTOCOL, PROTOCOL, SessionDesc, TabDesc},
 };
 
 /// With no session and no client for this long, the server exits.
@@ -39,6 +39,9 @@ const IDLE_EXIT: Duration = Duration::from_secs(5);
 const STOP_GRACE: Duration = Duration::from_millis(500);
 /// `sun_path` holds 104 bytes on macOS, the NUL included.
 const SOCKET_PATH_MAX: usize = 103;
+/// Adopt requests the app has not read yet: at most this many, for at most this long.
+const ADOPT_CAP: usize = 8;
+const ADOPT_TTL: Duration = Duration::from_secs(10);
 
 /// The socket of the server that keeps its files in `dir`; under `$TMPDIR` if `dir` is too
 /// long for a socket path.
@@ -226,6 +229,9 @@ struct Registry {
     /// The app's tabs as last published, in sidebar order; filtered to live sessions
     /// when a phone asks. Empty until the app publishes (e.g. no window is open).
     tabs: Mutex<Vec<TabDesc>>,
+    /// Phones' adopt requests, oldest first, until the app drains them. The server cannot
+    /// reach the app's connection, so it holds them for its next poll.
+    pending_adopts: Mutex<VecDeque<(Instant, AdoptRequest)>>,
     generation: AtomicU64,
     /// Connections being served that are not (yet) a session's.
     clients: AtomicUsize,
@@ -239,6 +245,7 @@ impl Registry {
         Ok(Self {
             sessions: Mutex::default(),
             tabs: Mutex::default(),
+            pending_adopts: Mutex::default(),
             generation: AtomicU64::new(0),
             clients: AtomicUsize::new(0),
             poller: Poller::new()?,
@@ -251,6 +258,31 @@ impl Registry {
 
     fn publish_tabs(&self, tabs: Vec<TabDesc>) {
         *self.tabs.lock().unwrap_or_else(PoisonError::into_inner) = tabs;
+    }
+
+    fn queue_adopt(&self, request: AdoptRequest) {
+        let mut pending = self
+            .pending_adopts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pending.push_back((Instant::now(), request));
+        while pending.len() > ADOPT_CAP {
+            pending.pop_front();
+        }
+    }
+
+    /// The adopt requests still within their time to live, taken out as read; the expired
+    /// go with them.
+    fn drain_adopts(&self) -> Vec<AdoptRequest> {
+        let mut pending = self
+            .pending_adopts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pending
+            .drain(..)
+            .filter(|(at, _)| at.elapsed() < ADOPT_TTL)
+            .map(|(_, request)| request)
+            .collect()
     }
 
     /// The published tabs with dead panes dropped, order preserved: a tab whose focused
@@ -411,10 +443,26 @@ fn serve_client(mut stream: UnixStream, registry: &Arc<Registry>) -> io::Result<
             }
             Frame::Watchers => wire::send(&mut stream, &Frame::Watching(watched(registry)))?,
             Frame::Describe => wire::send(&mut stream, &Frame::Roster(roster(registry)))?,
-            // Only the app may say what its tabs are; a phone's snapshot is dropped.
+            // Only the app may say what its tabs are, or read the adopt queue: a phone's
+            // snapshot and question are dropped.
             Frame::PublishTabs(tabs) if !remote => registry.publish_tabs(tabs),
-            Frame::PublishTabs(_) => {}
             Frame::DescribeTabs => wire::send(&mut stream, &Frame::Tabs(registry.tabs()))?,
+            Frame::PendingAdopts if !remote => {
+                wire::send(&mut stream, &Frame::Adopts(registry.drain_adopts()))?;
+            }
+            Frame::PublishTabs(_) | Frame::PendingAdopts => {}
+            Frame::Adopt(request) => {
+                if valid_adopt_id(&request.id) {
+                    registry.queue_adopt(request);
+                    wire::send(&mut stream, &Frame::AdoptQueued)?;
+                } else {
+                    log::warn!("session server: refused an adopt of {:?}", request.id);
+                    wire::send(
+                        &mut stream,
+                        &Frame::Failed(format!("invalid session id {:?}", request.id)),
+                    )?;
+                }
+            }
             Frame::Controllers => {
                 let controlling = registry
                     .lock()
@@ -426,9 +474,17 @@ fn serve_client(mut stream: UnixStream, registry: &Arc<Registry>) -> io::Result<
             }
             // A connection of its own may declare itself remote after its hello.
             Frame::Remote => remote = true,
-            Frame::StopAll => {
+            // A phone may end a session it shows, not every desktop job.
+            Frame::StopAll if !remote => {
                 stop_all(registry);
                 wire::send(&mut stream, &Frame::Stopped)?;
+            }
+            Frame::StopAll => {
+                log::warn!("session server: refused a StopAll from a remote connection");
+                wire::send(
+                    &mut stream,
+                    &Frame::Failed("remote clients may not stop all".into()),
+                )?;
             }
             Frame::Spawn { id, config } => {
                 stream = match spawn_in_served(stream, registry, id, &config, remote)? {
@@ -585,12 +641,18 @@ fn roster(registry: &Registry) -> Vec<SessionDesc> {
                     title: String::new(),
                     cwd: String::new(),
                     busy: false,
+                    job: String::new(),
                 };
             };
             // One probe per session: `cwd` and `is_busy` would each ask the kernel for
             // the foreground process, and Describe names every pane.
             let foreground = session.foreground();
             let busy = foreground.as_ref().is_some_and(|process| !process.is_shell);
+            let job = foreground
+                .as_ref()
+                .filter(|process| !process.is_shell)
+                .map(|process| process.name.clone())
+                .unwrap_or_default();
             SessionDesc {
                 id: id.clone(),
                 title: session.title().unwrap_or_default(),
@@ -599,9 +661,18 @@ fn roster(registry: &Registry) -> Vec<SessionDesc> {
                     .map(|cwd| cwd.to_string_lossy().into_owned())
                     .unwrap_or_default(),
                 busy,
+                job,
             }
         })
         .collect()
+}
+
+/// Whether `id` is a session id the app may adopt: 1 to 64 of `[A-Za-z0-9-]`.
+fn valid_adopt_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 /// Hangs every session up, then gives their programs a moment before the reaper's SIGKILL.

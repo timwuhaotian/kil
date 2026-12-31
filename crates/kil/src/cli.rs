@@ -8,7 +8,7 @@ use std::{ffi::OsString, path::PathBuf};
 pub const USAGE: &str = "usage: kil [--help] [--version]\n       kil --server <dir>\n       kil --remote [--host <ip>] [--port <n>] [--public] [--reset-pairing]";
 
 /// Full help, printed for `--help`.
-pub const HELP: &str = "Kil: a native macOS terminal.\n\nusage:\n  kil                         open the window\n  kil --server <dir>          run the session server (internal: owns every pane's PTY)\n  kil --remote [--host <ip>] [--port <n>] [--public] [--reset-pairing]\n                              expose the session server to Agent on Edge\n                              (--public uses tunnel_hostname/tunnel_token from config.toml;\n                               --reset-pairing revokes the paired phone and makes a fresh QR)\n  kil --help, -h              show this help\n  kil --version, -V           show the version\n\nAny other argument is rejected (exit 2) instead of opening the window.";
+pub const HELP: &str = "Kil: a native macOS terminal.\n\nusage:\n  kil                         open the window\n  kil --server <dir>          run the session server (internal: owns every pane's PTY)\n  kil --remote [--host <ip>] [--port <n>] [--public] [--reset-pairing]\n                              expose the session server to Kil Mobile\n                              (several phones can stay paired, each with its own one-time QR;\n                               --public uses tunnel_hostname/tunnel_token from config.toml;\n                               --reset-pairing revokes every paired phone and makes a fresh QR)\n  kil --help, -h              show this help\n  kil --version, -V           show the version\n\nAny other argument is rejected (exit 2) instead of opening the window.";
 
 /// What the process should do.
 #[derive(Debug)]
@@ -29,7 +29,7 @@ pub enum Command {
         /// The agent name: killi, claude or omp.
         agent: String,
     },
-    /// Expose the session server to Agent on Edge.
+    /// Expose the session server to Kil Mobile.
     Remote {
         /// Override the QR address.
         host: Option<String>,
@@ -37,7 +37,7 @@ pub enum Command {
         port: u16,
         /// Open a Cloudflare Tunnel and print a QR that works from anywhere.
         public: bool,
-        /// Revoke the paired phone: fresh certificate, code and verifier.
+        /// Revoke every paired phone: fresh certificate, code and verifier.
         reset_pairing: bool,
     },
 }

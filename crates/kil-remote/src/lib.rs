@@ -1,4 +1,4 @@
-//! The network bridge for Agent on Edge: `kil --remote` (or the standalone
+//! The network bridge for Kil Mobile: `kil --remote` (or the standalone
 //! `kil-remote` binary).
 //!
 //! Kil's session server deliberately listens only on a Unix socket trusted by
@@ -8,10 +8,12 @@
 //! 1. The Mac prints a QR code carrying the address, a one-time pairing code
 //!    and the SHA-256 fingerprint of a persistent self-signed certificate
 //!    (stored owner-only under the session dir; only a pairing reset rotates it).
-//! 2. Agent on Edge scans it, proves the code over TLS, and receives a device
-//!    token. The Mac keeps only a verifier — SHA-256 of the token bytes — so
-//!    later connections prove the token by challenge-response (`KIL3`) without
-//!    the token ever being stored on the Mac or re-sent after first pairing.
+//! 2. Kil Mobile scans it, proves the code over TLS, and receives a device
+//!    token. The Mac keeps only a verifier — SHA-256 of the token bytes — per
+//!    paired device, so later connections prove the token by
+//!    challenge-response (`KIL3`) without the token ever being stored on the
+//!    Mac or re-sent after first pairing. Several phones can be paired at once;
+//!    adding one never revokes the others.
 //! 3. The bridge then does nothing but pump bytes between the TLS stream and
 //!    the session server's Unix socket. It never parses terminal output, so
 //!    the server's wire protocol and its `peer_uid` trust check are untouched.
@@ -35,6 +37,7 @@
 
 use std::{
     collections::HashMap,
+    fmt::Write as _,
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, UdpSocket},
     path::{Path, PathBuf},
     sync::{
@@ -85,8 +88,8 @@ pub struct Config {
     /// The token of the user's own remotely-managed Cloudflare Tunnel,
     /// handed to `cloudflared` via its environment. Required when `public`.
     pub tunnel_token: Option<String>,
-    /// Discard the persisted certificate, pairing code and device-token
-    /// verifier on start and generate all fresh, revoking the old phone.
+    /// Discard the persisted certificate, pairing codes and every device-token
+    /// verifier on start and generate all fresh, revoking every paired device.
     pub reset_pairing: bool,
 }
 
@@ -98,6 +101,19 @@ pub struct QrPayload {
     pub code: String,
     pub fingerprint: String,
     pub url: String,
+}
+
+/// A paired phone as the Settings panel lists it: never the verifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+    /// Unix seconds.
+    pub created_at: u64,
+    /// Unix seconds, refreshed on disk at most once a minute per device.
+    pub last_seen_at: u64,
+    /// Whether this device holds an authenticated connection right now.
+    pub online: bool,
 }
 
 /// Bounds on unauthenticated work: a successful bridge connection can type as
@@ -116,16 +132,34 @@ const CERT_FILE: &str = "bridge-cert.der";
 const KEY_FILE: &str = "bridge-key.der";
 const PAIRING_FILE: &str = "bridge-pairing.txt";
 
+/// Caps of the registry: paired devices, and pairing codes waiting to be spent.
+const MAX_DEVICES: usize = 8;
+const MAX_PENDING_CODES: usize = 4;
+const MAX_NAME_BYTES: usize = 40;
+const LAST_SEEN_WRITE_SECS: u64 = 60;
+const DEFAULT_DEVICE_NAME: &str = "iPhone";
+
+/// One paired phone. The id is 16 lowercase hex chars, public and stable, so a
+/// phone can name the device it proves itself to be; only `verifier` is secret.
+#[derive(Clone)]
+struct Device {
+    id: String,
+    name: String,
+    verifier: [u8; 32],
+    created_at: u64,
+    last_seen_at: u64,
+}
+
 /// The pairing state persisted under `Config.dir`: the certificate the phone
-/// pins, its key, the unspent pairing code, and — once paired — the device
+/// pins, its key, the unspent pairing codes, and per paired device the
 /// token's verifier only, never the token itself. All files are owner-only.
 struct PairingState {
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
     fingerprint: String,
     fingerprint_bytes: [u8; 32],
-    code: String,
-    verifier: Option<[u8; 32]>,
+    codes: Vec<String>,
+    devices: Vec<Device>,
 }
 
 fn acceptor_for(cert_der: &[u8], key_der: &[u8]) -> Result<TlsAcceptor> {
@@ -160,8 +194,8 @@ fn load_or_create_state(dir: &Path, reset: bool) -> Result<(PairingState, TlsAcc
         key_der: certified.key_pair.serialize_der(),
         fingerprint: fp,
         fingerprint_bytes,
-        code: random_hex32()?,
-        verifier: None,
+        codes: vec![random_hex32()?],
+        devices: Vec::new(),
     };
     save_state(dir, &state).context("persist the bridge pairing state")?;
     let acceptor = acceptor_for(&state.cert_der, &state.key_der)?;
@@ -181,8 +215,20 @@ fn load_state(dir: &Path) -> Result<Option<PairingState>> {
     let key_der = std::fs::read(&key_path).context("read the persisted bridge private key")?;
     let text =
         std::fs::read_to_string(&pairing_path).context("read the persisted pairing state")?;
-    let state = parse_state(cert_der, key_der, &text)
+    let mtime = std::fs::metadata(&pairing_path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_secs());
+    let (state, migrated) = parse_state(cert_der, key_der, &text, mtime)
         .context("persisted pairing state is invalid; explicitly reset pairing")?;
+    if migrated {
+        write_private(
+            &pairing_path,
+            registry_text(&state.fingerprint, &state.codes, &state.devices).as_bytes(),
+        )
+        .context("migrate the persisted pairing state to v=2")?;
+    }
     // Files we wrote are 0600; tighten any that were loosened since.
     for path in [&cert_path, &key_path, &pairing_path] {
         set_owner_only(path).context("secure the persisted bridge files")?;
@@ -190,66 +236,165 @@ fn load_state(dir: &Path) -> Result<Option<PairingState>> {
     Ok(Some(state))
 }
 
-fn parse_state(cert_der: Vec<u8>, key_der: Vec<u8>, text: &str) -> Option<PairingState> {
-    let mut fingerprint = None;
-    let mut code = None;
-    let mut verifier: Option<Option<[u8; 32]>> = None;
-    let mut seen_version = false;
+/// The persisted state, strictly parsed. A v=1 file (one code, one verifier)
+/// migrates to the registry without rotating anything: its paired phone keeps
+/// working, and the second item says the caller must rewrite the file.
+fn parse_state(
+    cert_der: Vec<u8>,
+    key_der: Vec<u8>,
+    text: &str,
+    pairing_mtime: u64,
+) -> Option<(PairingState, bool)> {
+    let mut fingerprint: Option<String> = None;
+    let mut version: Option<u8> = None;
+    let mut fields: Vec<(&str, &str)> = Vec::new();
     for line in text.lines() {
         if line.is_empty() {
             continue;
         }
         let (key, value) = line.split_once('=')?;
-        match key {
-            "v" => {
-                if value != "1" || seen_version {
-                    return None;
-                }
-                seen_version = true;
+        if key == "v" {
+            if version.is_some() {
+                return None;
             }
+            let parsed = value.parse::<u8>().ok()?;
+            if parsed != 1 && parsed != 2 {
+                return None;
+            }
+            version = Some(parsed);
+        } else {
+            fields.push((key, value));
+        }
+    }
+    let version = version?;
+    let mut codes: Vec<String> = Vec::new();
+    let mut devices: Vec<Device> = Vec::new();
+    let mut legacy_verifier: Option<Option<[u8; 32]>> = None;
+    for (key, value) in fields {
+        match key {
             "fingerprint" => {
                 if fingerprint.is_some() {
                     return None;
                 }
                 fingerprint = Some(value.to_owned());
             }
-            "code" => {
-                if code.is_some() {
+            "code" if version == 1 => {
+                // A v=1 file has exactly one code; the verifier line is
+                // required, in any order relative to the code.
+                if !codes.is_empty() {
                     return None;
                 }
-                code = Some(value.to_owned());
+                codes.push(value.to_owned());
             }
-            "verifier" => {
-                if verifier.is_some() {
+            "code" if version == 2 => {
+                if codes.len() >= MAX_PENDING_CODES || decode_hex32(value).is_none() {
                     return None;
                 }
-                verifier = Some(if value.is_empty() {
+                codes.push(value.to_owned());
+            }
+            "verifier" if version == 1 => {
+                if legacy_verifier.is_some() {
+                    return None;
+                }
+                legacy_verifier = Some(if value.is_empty() {
                     None
                 } else {
                     Some(decode_hex32(value)?)
                 });
             }
+            "device" if version == 2 => {
+                let device = parse_device_line(value)?;
+                if devices.len() >= MAX_DEVICES || devices.iter().any(|d| d.id == device.id) {
+                    return None;
+                }
+                devices.push(device);
+            }
             _ => return None,
         }
     }
     let fingerprint = fingerprint?;
-    let code = code?;
-    let verifier = verifier?;
-    if !seen_version || decode_hex32(&code).is_none() {
-        return None;
-    }
     let digest_bytes = digest(&SHA256, &cert_der);
     let fingerprint_bytes = *digest_bytes.as_ref().first_chunk::<32>()?;
     if fingerprint != to_hex(&fingerprint_bytes) || cert_der.is_empty() || key_der.is_empty() {
         return None;
     }
-    Some(PairingState {
-        cert_der,
-        key_der,
-        fingerprint,
-        fingerprint_bytes,
-        code,
+    let (codes, devices, migrated) = match version {
+        1 => {
+            let (codes, devices) = migrate_v1(codes, legacy_verifier?, pairing_mtime)?;
+            (codes, devices, true)
+        }
+        2 => {
+            if legacy_verifier.is_some() || devices.len() > MAX_DEVICES {
+                return None;
+            }
+            (codes, devices, false)
+        }
+        _ => return None,
+    };
+    Some((
+        PairingState {
+            cert_der,
+            key_der,
+            fingerprint,
+            fingerprint_bytes,
+            codes,
+            devices,
+        },
+        migrated,
+    ))
+}
+
+/// Turns a v=1 legacy state into the registry: the verifier becomes a device
+/// named "iPhone" and its code goes with it (a spent code stays spent); an
+/// unspent code is simply the pending code.
+fn migrate_v1(
+    codes: Vec<String>,
+    verifier: Option<[u8; 32]>,
+    pairing_mtime: u64,
+) -> Option<(Vec<String>, Vec<Device>)> {
+    if codes.len() != 1 || decode_hex32(&codes[0]).is_none() {
+        return None;
+    }
+    match verifier {
+        Some(verifier) => Some((
+            Vec::new(),
+            vec![Device {
+                id: random_hex16().ok()?,
+                name: DEFAULT_DEVICE_NAME.to_owned(),
+                verifier,
+                created_at: pairing_mtime,
+                last_seen_at: 0,
+            }],
+        )),
+        None => Some((codes, Vec::new())),
+    }
+}
+
+/// `device=<id16> <created> <last_seen> <verifier64> <name>`; the name is the
+/// rest of the line, no control characters, at most [`MAX_NAME_BYTES`] bytes.
+fn parse_device_line(value: &str) -> Option<Device> {
+    let mut fields = value.splitn(5, ' ');
+    let id = fields.next()?;
+    let created_at = fields.next()?.parse::<u64>().ok()?;
+    let last_seen_at = fields.next()?.parse::<u64>().ok()?;
+    let verifier = decode_hex32(fields.next()?)?;
+    let name = fields.next()?;
+    if id.len() != 16
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || name.is_empty()
+        || name.len() > MAX_NAME_BYTES
+        || name.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(Device {
+        id: id.to_owned(),
+        name: name.to_owned(),
         verifier,
+        created_at,
+        last_seen_at,
     })
 }
 
@@ -292,53 +437,139 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn pairing_text(state: &PairingState) -> String {
-    let verifier = state
-        .verifier
-        .as_ref()
-        .map_or_else(String::new, |v| to_hex(v));
-    format!(
-        "v=1\nfingerprint={}\ncode={}\nverifier={verifier}\n",
-        state.fingerprint, state.code
-    )
+/// The v=2 pairing file: one line per unspent code, one per paired device.
+fn registry_text(fingerprint: &str, codes: &[String], devices: &[Device]) -> String {
+    let mut text = format!("v=2\nfingerprint={fingerprint}\n");
+    for code in codes {
+        text.push_str("code=");
+        text.push_str(code);
+        text.push('\n');
+    }
+    for device in devices {
+        let _ = writeln!(
+            text,
+            "device={} {} {} {} {}",
+            device.id,
+            device.created_at,
+            device.last_seen_at,
+            to_hex(&device.verifier),
+            device.name
+        );
+    }
+    text
 }
 
 fn save_state(dir: &Path, state: &PairingState) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     write_private(&dir.join(CERT_FILE), &state.cert_der)?;
     write_private(&dir.join(KEY_FILE), &state.key_der)?;
-    save_pairing_file(dir, state)
+    write_private(
+        &dir.join(PAIRING_FILE),
+        registry_text(&state.fingerprint, &state.codes, &state.devices).as_bytes(),
+    )
 }
 
-fn save_pairing_file(dir: &Path, state: &PairingState) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
-    write_private(&dir.join(PAIRING_FILE), pairing_text(state).as_bytes())
-}
-
-/// The unspent pairing code, the device-token verifier once paired, and the
-/// failure ledger throttling brute force. The code never expires on a clock:
-/// it is good until spent or the pairing is reset, and it persists across
-/// restarts so an unscanned QR still works.
+/// The unspent pairing codes, the paired devices with their token verifiers,
+/// and the failure ledger throttling brute force. A code never expires on a
+/// clock: it is good until spent or the pairing is reset, and it persists
+/// across restarts so an unscanned QR still works. The registry is serialized
+/// from here, so memory and disk cannot diverge.
 struct Auth {
     dir: PathBuf,
     fingerprint: String,
     fingerprint_bytes: [u8; 32],
-    code: String,
-    verifier: Option<[u8; 32]>,
+    codes: Vec<String>,
+    devices: Vec<Device>,
+    /// Per paired device, the live connections' cut signal: `true` closes them.
+    revoked: HashMap<String, watch::Sender<bool>>,
+    /// Authenticated connections open right now, per device id. In memory only:
+    /// a restart has no live connections.
+    active: HashMap<String, usize>,
     failures: HashMap<IpAddr, (u32, std::time::Instant)>,
     global_failures: (u32, std::time::Instant),
 }
 
 impl Auth {
     fn from_state(dir: &Path, state: &PairingState) -> Self {
+        let revoked = state
+            .devices
+            .iter()
+            .map(|device| (device.id.clone(), watch::channel(false).0))
+            .collect();
         Self {
             dir: dir.to_owned(),
             fingerprint: state.fingerprint.clone(),
             fingerprint_bytes: state.fingerprint_bytes,
-            code: state.code.clone(),
-            verifier: state.verifier,
+            codes: state.codes.clone(),
+            devices: state.devices.clone(),
+            revoked,
+            active: HashMap::new(),
             failures: HashMap::new(),
             global_failures: (0, std::time::Instant::now()),
+        }
+    }
+
+    fn save(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        write_private(
+            &self.dir.join(PAIRING_FILE),
+            registry_text(&self.fingerprint, &self.codes, &self.devices).as_bytes(),
+        )
+    }
+
+    fn info(&self) -> Vec<DeviceInfo> {
+        self.devices
+            .iter()
+            .map(|device| DeviceInfo {
+                id: device.id.clone(),
+                name: device.name.clone(),
+                created_at: device.created_at,
+                last_seen_at: device.last_seen_at,
+                online: self.active.get(&device.id).copied().unwrap_or(0) > 0,
+            })
+            .collect()
+    }
+
+    /// An authenticated connection for `id` is open now.
+    fn note_connected(&mut self, id: &str) {
+        *self.active.entry(id.to_owned()).or_insert(0) += 1;
+    }
+
+    /// One of `id`'s authenticated connections ended.
+    fn note_disconnected(&mut self, id: &str) {
+        let Some(count) = self.active.get_mut(id) else {
+            return;
+        };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.active.remove(id);
+        }
+    }
+
+    /// A receiver that fires when `id` is revoked while this connection lives.
+    /// A device revoked before the subscription yields an already-fired
+    /// receiver, so a revoke racing authentication still cuts the connection.
+    fn revoke_signal(&self, id: &str) -> watch::Receiver<bool> {
+        match self.revoked.get(id) {
+            Some(sender) => sender.subscribe(),
+            None => watch::channel(true).1,
+        }
+    }
+
+    /// Notes that `id` authenticated now. The in-memory time is always
+    /// current; `last_seen_at` is written to disk only once per
+    /// [`LAST_SEEN_WRITE_SECS`] per device.
+    fn note_seen(&mut self, id: &str) {
+        let now = unix_now();
+        let Some(device) = self.devices.iter_mut().find(|device| device.id == id) else {
+            return;
+        };
+        let gap = now.saturating_sub(device.last_seen_at);
+        device.last_seen_at = now;
+        if gap >= LAST_SEEN_WRITE_SECS
+            && let Err(err) = self.save()
+        {
+            log::warn!("bridge: could not persist the device's last-seen time: {err:#}");
         }
     }
 
@@ -381,6 +612,74 @@ impl Auth {
         self.failures.remove(&ip);
         self.global_failures = (0, std::time::Instant::now());
     }
+
+    /// Mints a fresh one-time pairing code and persists it. Nothing else
+    /// changes: same certificate, port and paired devices.
+    fn mint_code(&mut self) -> Result<String> {
+        if self.devices.len() >= MAX_DEVICES {
+            bail!("at most {MAX_DEVICES} devices may be paired at once");
+        }
+        if self.codes.len() >= MAX_PENDING_CODES {
+            bail!("at most {MAX_PENDING_CODES} pairing codes may wait at once");
+        }
+        let code = random_hex32()?;
+        self.codes.push(code.clone());
+        if let Err(err) = self.save() {
+            self.codes.pop();
+            return Err(err);
+        }
+        Ok(code)
+    }
+
+    fn rename(&mut self, id: &str, name: &str) -> Result<()> {
+        let Some(index) = self.devices.iter().position(|device| device.id == id) else {
+            bail!("no paired device {id}");
+        };
+        let name = clean_name(name);
+        let previous = std::mem::replace(&mut self.devices[index].name, name);
+        if let Err(err) = self.save() {
+            self.devices[index].name = previous;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Removes `id`: its token stops authenticating and its live connections
+    /// are cut. `false` when no such device; nothing else is touched.
+    fn revoke(&mut self, id: &str) -> Result<bool> {
+        let Some(index) = self.devices.iter().position(|device| device.id == id) else {
+            return Ok(false);
+        };
+        let device = self.devices.remove(index);
+        if let Err(err) = self.save() {
+            self.devices.insert(index, device);
+            return Err(err);
+        }
+        if let Some(cut) = self.revoked.remove(id) {
+            let _ = cut.send(true);
+        }
+        Ok(true)
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// A device name as the Mac keeps it: trimmed, without control characters, at
+/// most [`MAX_NAME_BYTES`] bytes on a char boundary, never empty.
+fn clean_name(raw: &str) -> String {
+    let trimmed: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
+    if trimmed.is_empty() {
+        return DEFAULT_DEVICE_NAME.to_owned();
+    }
+    let mut end = trimmed.len().min(MAX_NAME_BYTES);
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].trim().to_owned()
 }
 
 /// The user's tunnel for a public bridge — its hostname and token, trimmed —
@@ -408,12 +707,27 @@ fn public_tunnel(config: &Config) -> Result<Option<(String, String)>> {
     Ok(Some((hostname.to_owned(), token.to_owned())))
 }
 
+/// What every QR payload shares: the address the bridge listens on and the
+/// pinned identity. Kept once the bridge is ready, so a fresh pairing code can
+/// be turned into a QR payload at any time.
+#[derive(Clone)]
+struct QrBase {
+    host: String,
+    port: u16,
+    lan_host: String,
+    tls_port: u16,
+    public: bool,
+    fingerprint: String,
+    /// The Mac's sanitized name, carried by the QR as `&name=`.
+    name: Option<String>,
+}
+
 /// An embeddable bridge: the same TLS tunnel as `kil --remote`, running on a
 /// background thread so the Kil app can show the QR in its Settings window.
 pub struct Bridge {
     auth: Arc<Mutex<Auth>>,
     shutdown: watch::Sender<bool>,
-    qr: Arc<Mutex<Option<QrPayload>>>,
+    qr_base: Arc<Mutex<Option<QrBase>>>,
     error: Arc<Mutex<Option<String>>>,
     /// Whether the session server understands a phone's declaration, probed
     /// once when the bridge starts: a server that answers it also answers the
@@ -438,13 +752,12 @@ impl Bridge {
 
         let (state, acceptor) = load_or_create_state(&config.dir, config.reset_pairing)?;
         let fingerprint = state.fingerprint.clone();
-        let code = state.code.clone();
         let listener = StdTcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, config.port)))
             .with_context(|| format!("bind port {}", config.port))?;
         listener.set_nonblocking(true)?;
 
         let auth = Arc::new(Mutex::new(Auth::from_state(&config.dir, &state)));
-        let qr = Arc::new(Mutex::new(None));
+        let qr_base = Arc::new(Mutex::new(None));
         let error = Arc::new(Mutex::new(None));
         let tags_remote = Arc::new(AtomicBool::new(false));
         let socket_path = kil_term::server::socket_path(&config.dir);
@@ -453,7 +766,7 @@ impl Bridge {
 
         let config = config.clone();
         let thread_auth = Arc::clone(&auth);
-        let qr_ready = Arc::clone(&qr);
+        let base_slot = Arc::clone(&qr_base);
         let error_slot = Arc::clone(&error);
         let thread_tags = Arc::clone(&tags_remote);
         let thread = std::thread::Builder::new()
@@ -481,34 +794,19 @@ impl Bridge {
                         tunnel_config.as_ref().map(|(_, token)| token.as_str()),
                         tls_port,
                         &thread_tags,
+                        Arc::clone(&error_slot),
                     );
                     let Some((tags, mut tunnel)) = until_stopped(&mut cancel, setup).await? else {
                         log::info!("stopping (shutdown during setup)");
                         return Ok(());
                     };
-                    let lan_host = match config.host.as_deref() {
-                        Some(host) => host.to_owned(),
-                        None => lan_ip()?.to_string(),
-                    };
-                    let (host, port, url) = if let Some((hostname, _)) = tunnel_config.as_ref() {
-                        let host = hostname.clone();
-                        let url = format!(
-                            "kil://{host}:443?code={code}&fp=sha256:{fingerprint}&v=1&tun=ws&lan={lan_host}:{tls_port}"
-                        );
-                        (host, 443, url)
-                    } else {
-                        let url = format!(
-                            "kil://{lan_host}:{tls_port}?code={code}&fp=sha256:{fingerprint}&v=1"
-                        );
-                        (lan_host, tls_port, url)
-                    };
-                    *qr_ready.lock().unwrap_or_else(PoisonError::into_inner) = Some(QrPayload {
-                        host,
-                        port,
-                        code,
-                        fingerprint,
-                        url,
-                    });
+                    let base = qr_base_for(
+                        tunnel_config.as_ref(),
+                        config.host.as_deref(),
+                        tls_port,
+                        &fingerprint,
+                    )?;
+                    *base_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(base);
 
                     let result = serve(
                         listener,
@@ -535,7 +833,7 @@ impl Bridge {
         Ok(Arc::new(Self {
             auth,
             shutdown: shutdown_tx,
-            qr,
+            qr_base,
             error,
             tags_remote,
             thread: Mutex::new(Some(thread)),
@@ -556,23 +854,84 @@ impl Bridge {
         }
     }
 
-    /// The QR payload once the bridge is ready; `None` while it is still
-    /// setting up (or after it stopped).
+    /// Whether the bridge finished setting up (listener bound, tunnel ready).
+    pub fn is_ready(&self) -> bool {
+        self.qr_base
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// The QR payload for the first unspent pairing code: `None` while the
+    /// bridge is still setting up or when no code is pending — call
+    /// [`Bridge::add_device`] to mint one.
     pub fn qr(&self) -> Option<QrPayload> {
-        self.qr
+        let base = self
+            .qr_base
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let guard = self.auth.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.codes.first().map(|code| build_qr(&base, code))
+    }
+
+    /// Mints a fresh one-time pairing code and returns the QR payload for it.
+    /// The certificate, port, fingerprint and every paired device stay as
+    /// they are: the new phone is added, nobody is revoked.
+    ///
+    /// # Errors
+    /// If the bridge is not ready, too many codes are already pending, or the
+    /// registry cannot be persisted.
+    pub fn add_device(&self) -> Result<QrPayload> {
+        let base = self
+            .qr_base
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+            .context("the bridge is not ready yet")?;
+        let code = {
+            let mut guard = self.auth.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.mint_code()?
+        };
+        Ok(build_qr(&base, &code))
     }
 
-    /// Whether a phone has already spent the pairing code — true immediately
-    /// after a restart too, since the verifier is persisted.
-    pub fn paired(&self) -> bool {
+    /// The paired devices, never their verifiers.
+    pub fn devices(&self) -> Vec<DeviceInfo> {
         self.auth
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .verifier
-            .is_some()
+            .info()
+    }
+
+    /// Revokes one device: its token stops working, and its open relay
+    /// connections are cut. `false` when no device has that id.
+    ///
+    /// # Errors
+    /// If the registry cannot be persisted.
+    pub fn revoke_device(&self, id: &str) -> Result<bool> {
+        let mut guard = self.auth.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.revoke(id)
+    }
+
+    /// Renames one device.
+    ///
+    /// # Errors
+    /// If no device has that id or the registry cannot be persisted.
+    pub fn rename_device(&self, id: &str, name: &str) -> Result<()> {
+        let mut guard = self.auth.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.rename(id, name)
+    }
+
+    /// Whether at least one device is paired — true immediately after a
+    /// restart too, since the devices are persisted.
+    pub fn paired(&self) -> bool {
+        !self
+            .auth
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .devices
+            .is_empty()
     }
 
     /// Whether the session server reports a phone's presence at all. The
@@ -635,11 +994,110 @@ fn wait_for_qr(bridge: &Bridge, timeout: Duration) -> Result<QrPayload> {
         if let Some(err) = bridge.error() {
             bail!("{err}");
         }
+        if bridge.is_ready() {
+            return bridge.add_device();
+        }
         if std::time::Instant::now() >= deadline {
             bail!("the bridge did not become ready in time");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// The address and identity a QR carries: the tunnel hostname on port 443 when
+/// public, the LAN address and port otherwise, plus this Mac's sanitized name.
+fn qr_base_for(
+    tunnel_config: Option<&(String, String)>,
+    host_override: Option<&str>,
+    tls_port: u16,
+    fingerprint: &str,
+) -> Result<QrBase> {
+    let lan_host = match host_override {
+        Some(host) => host.to_owned(),
+        None => lan_ip()?.to_string(),
+    };
+    let name = mac_name();
+    Ok(match tunnel_config {
+        Some((hostname, _)) => QrBase {
+            host: hostname.clone(),
+            port: 443,
+            lan_host,
+            tls_port,
+            public: true,
+            fingerprint: fingerprint.to_owned(),
+            name,
+        },
+        None => QrBase {
+            host: lan_host.clone(),
+            port: tls_port,
+            lan_host,
+            tls_port,
+            public: false,
+            fingerprint: fingerprint.to_owned(),
+            name,
+        },
+    })
+}
+
+/// Builds the QR payload for one pairing code from the bridge's fixed base:
+/// same host, port, fingerprint and Mac name for every device added.
+fn build_qr(base: &QrBase, code: &str) -> QrPayload {
+    let fingerprint = base.fingerprint.as_str();
+    let mut url = if base.public {
+        format!(
+            "kil://{}:443?code={code}&fp=sha256:{fingerprint}&v=1&tun=ws&lan={}:{}",
+            base.host, base.lan_host, base.tls_port
+        )
+    } else {
+        format!(
+            "kil://{}:{}?code={code}&fp=sha256:{fingerprint}&v=1",
+            base.host, base.port
+        )
+    };
+    if let Some(name) = &base.name {
+        url.push_str("&name=");
+        url.push_str(name);
+    }
+    QrPayload {
+        host: base.host.clone(),
+        port: base.port,
+        code: code.to_owned(),
+        fingerprint: base.fingerprint.clone(),
+        url,
+    }
+}
+
+/// This Mac's name as the QR carries it: `[a-z0-9-]{1,32}`, lowercased, or
+/// `None` when nothing usable is left (the `&name=` parameter is then omitted).
+fn mac_name() -> Option<String> {
+    sanitize_hostname(&hostname()?)
+}
+
+/// The machine's host name from `gethostname(2)`.
+#[expect(
+    unsafe_code,
+    reason = "libc::gethostname is the only portable host name API"
+)]
+fn hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is a valid writable buffer and its length is passed as the
+    // buffer size; the call writes at most that many bytes.
+    let result = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+    if result != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&byte| byte == 0).unwrap_or(buf.len());
+    Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+}
+
+fn sanitize_hostname(raw: &str) -> Option<String> {
+    let name: String = raw
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| matches!(c, 'a'..='z' | '0'..='9' | '-'))
+        .take(32)
+        .collect();
+    (!name.is_empty()).then_some(name)
 }
 
 /// The fixed loopback port of the WebSocket shim: the ingress rule in the
@@ -653,11 +1111,12 @@ const SHIM_PORT: u16 = 48242;
 /// connection to the loopback WebSocket shim below. The pinned TLS stream
 /// rides inside the WebSocket frames, so Cloudflare relays ciphertext only.
 struct PublicTunnel {
-    child: Child,
+    stop: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl PublicTunnel {
-    async fn start(tls_port: u16, token: &str) -> Result<Self> {
+    async fn start(tls_port: u16, token: &str, error: Arc<Mutex<Option<String>>>) -> Result<Self> {
         let shim = TcpListener::bind((Ipv4Addr::LOCALHOST, SHIM_PORT))
             .await
             .with_context(|| format!("bind the WebSocket shim on 127.0.0.1:{SHIM_PORT}"))?;
@@ -677,14 +1136,50 @@ impl PublicTunnel {
             .spawn()
             .context("start cloudflared")?;
         wait_for_tunnel_ready(&mut child).await?;
-        Ok(Self { child })
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(wait_on_tunnel(child, stop_rx, error));
+        Ok(Self {
+            stop: stop_tx,
+            task: Some(task),
+        })
     }
 
     async fn stop(&mut self) {
-        if let Err(err) = self.child.kill().await {
-            log::warn!("cloudflared: failed to stop the tunnel: {err}");
+        let _ = self.stop.send(true);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
         }
-        let _ = self.child.wait().await;
+    }
+}
+
+/// Watches `cloudflared` once the tunnel is up: an unexpected exit is logged
+/// and put in the bridge's error slot so the Settings panel can show it; the
+/// stop signal kills the child and waits for it quietly.
+async fn wait_on_tunnel(
+    mut child: Child,
+    mut stop: watch::Receiver<bool>,
+    error: Arc<Mutex<Option<String>>>,
+) {
+    tokio::select! {
+        status = child.wait() => {
+            if *stop.borrow() {
+                return;
+            }
+            let reason = match status {
+                Ok(status) if status.success() => "exited".to_owned(),
+                Ok(status) => format!("exited with {status}"),
+                Err(err) => format!("could not be awaited: {err}"),
+            };
+            log::error!("cloudflared {reason}");
+            *error.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(format!("the Cloudflare Tunnel {reason}"));
+        }
+        _ = stop.changed() => {
+            if let Err(err) = child.kill().await {
+                log::warn!("cloudflared: failed to stop the tunnel: {err}");
+            }
+            let _ = child.wait().await;
+        }
     }
 }
 
@@ -1139,13 +1634,14 @@ async fn prepare(
     tunnel_token: Option<&str>,
     tls_port: u16,
     tags_remote: &AtomicBool,
+    error: Arc<Mutex<Option<String>>>,
 ) -> Result<(bool, Option<PublicTunnel>)> {
     ensure_server(socket_path, config.launcher.as_deref(), &config.dir).await?;
     keep_alive(socket_path).await?;
     let tags = server_tags_remote(socket_path).await;
     tags_remote.store(tags, Ordering::Release);
     let tunnel = match tunnel_token {
-        Some(token) => Some(PublicTunnel::start(tls_port, token).await?),
+        Some(token) => Some(PublicTunnel::start(tls_port, token, error).await?),
         None => None,
     };
     Ok((tags, tunnel))
@@ -1272,15 +1768,20 @@ async fn handle_connection(
         .await
         .ok()
         .flatten();
-    let Some(ok_reply) = outcome else {
+    let Some(authenticated) = outcome else {
         fail_penalty(&auth, peer.ip()).await;
         let _ = reply(&mut reader, "ERR rejected").await;
         return Ok(());
     };
-    {
+    let ok_reply = authenticated.reply;
+    let device_id = authenticated.device_id;
+    let revoked = {
         let mut guard = auth.lock().unwrap_or_else(PoisonError::into_inner);
         guard.note_success(peer.ip());
-    }
+        guard.note_connected(&device_id);
+        guard.revoke_signal(&device_id)
+    };
+    let _active = ActiveConnection::new(Arc::clone(&auth), device_id.clone());
 
     // Authentication is complete; deliver its reply before fallible relay setup.
     tokio::time::timeout(AUTH_TIMEOUT, reply(&mut reader, &ok_reply))
@@ -1309,7 +1810,7 @@ async fn handle_connection(
             .await
             .context("forward pipelined wire bytes")?;
     }
-    pump_bidirectional(tls, unix).await;
+    pump_bidirectional(tls, unix, revoked).await;
     Ok(())
 }
 
@@ -1328,16 +1829,47 @@ where
     }
 }
 
-async fn pump_bidirectional<A, B>(a: A, b: B)
+async fn pump_bidirectional<A, B>(a: A, b: B, mut revoked: watch::Receiver<bool>)
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
     let (mut a_reader, mut a_writer) = split(a);
     let (mut b_reader, mut b_writer) = split(b);
+    // A revoked device's connection ends mid-pump: the select arm fires and the
+    // streams drop, closing both sides.
+    let revoke = async {
+        loop {
+            if *revoked.borrow_and_update() || revoked.changed().await.is_err() {
+                return;
+            }
+        }
+    };
     tokio::select! {
+        biased;
+        () = revoke => {}
         _ = pump(&mut a_reader, &mut b_writer) => {}
         _ = pump(&mut b_reader, &mut a_writer) => {}
+    }
+}
+
+/// An authenticated phone connection, counted in [`Auth::active`] until it
+/// ends (normally, by revocation, or on an error).
+struct ActiveConnection {
+    auth: Arc<Mutex<Auth>>,
+    device_id: String,
+}
+
+impl ActiveConnection {
+    fn new(auth: Arc<Mutex<Auth>>, device_id: String) -> Self {
+        Self { auth, device_id }
+    }
+}
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        let mut guard = self.auth.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.note_disconnected(&self.device_id);
     }
 }
 
@@ -1397,70 +1929,161 @@ async fn reply(reader: &mut TlsReader, text: &str) -> Result<()> {
 
 type TlsReader = BufReader<tokio_rustls::server::TlsStream<TcpStream>>;
 
-/// Runs one auth exchange over the TLS stream and returns the `OK …` reply
-/// on success. `KIL1` spends the pairing code and issues the device token;
-/// `KIL2` is the legacy bearer reconnect; `KIL3` proves the token by
-/// HMAC challenge-response so it never crosses the wire again.
-async fn authenticate(reader: &mut TlsReader, auth: &Mutex<Auth>) -> Option<String> {
+/// A completed auth exchange: the `OK …` reply and the device it proved.
+struct Authenticated {
+    reply: String,
+    device_id: String,
+}
+
+/// Runs one auth exchange over the TLS stream. `KIL1`/`KIL4` spend a pending
+/// pairing code and issue the device token (`KIL4` also names the device and
+/// reports its new id); `KIL2` is the legacy bearer reconnect; `KIL3` proves
+/// the token by HMAC challenge-response so it never crosses the wire again —
+/// bare against every paired device, `KIL3 <id>` against that device only.
+async fn authenticate(reader: &mut TlsReader, auth: &Mutex<Auth>) -> Option<Authenticated> {
     let line = read_auth_line(reader).await?;
     if let Some(code) = line.strip_prefix("KIL1 ") {
-        return pair_with_code(code, auth).map(|token| format!("OK {token}"));
+        let (token, device_id) = pair_with_code(code, DEFAULT_DEVICE_NAME, auth)?;
+        return Some(Authenticated {
+            reply: format!("OK {token}"),
+            device_id,
+        });
+    }
+    if let Some(rest) = line.strip_prefix("KIL4 ") {
+        let (code, name) = rest.split_once(' ').unwrap_or((rest, ""));
+        let (token, device_id) = pair_with_code(code, name, auth)?;
+        return Some(Authenticated {
+            reply: format!("OK {token} {device_id}"),
+            device_id,
+        });
     }
     if let Some(token) = line.strip_prefix("KIL2 ") {
         // Legacy clients retain the OK payload as their session token.
-        return check_bearer(token, auth).then(|| format!("OK {}", token.trim()));
-    }
-    if line == "KIL3" {
-        let (verifier, fingerprint_bytes) = {
-            let guard = auth.lock().unwrap_or_else(PoisonError::into_inner);
-            (guard.verifier?, guard.fingerprint_bytes)
+        let device_id = {
+            let mut guard = auth.lock().unwrap_or_else(PoisonError::into_inner);
+            let device_id = bearer_device(&guard, token)?;
+            guard.note_seen(&device_id);
+            device_id
         };
-        let nonce = random_bytes32().ok()?;
-        reply(reader, &format!("CHAL {}", to_hex(&nonce)))
-            .await
-            .ok()?;
-        let response = read_auth_line(reader).await?;
-        let presented = decode_hex32(response.strip_prefix("RESP ")?)?;
-        let expected = kil3_response(&verifier, &nonce, &fingerprint_bytes);
-        return constant_time_eq(&presented, &expected).then(|| "OK device".to_owned());
+        return Some(Authenticated {
+            reply: format!("OK {}", token.trim()),
+            device_id,
+        });
     }
-    None
+    let requested_id = if line == "KIL3" {
+        None
+    } else {
+        Some(line.strip_prefix("KIL3 ")?.trim().to_owned())
+    };
+    let nonce = random_bytes32().ok()?;
+    reply(reader, &format!("CHAL {}", to_hex(&nonce)))
+        .await
+        .ok()?;
+    let response = read_auth_line(reader).await?;
+    let presented = decode_hex32(response.strip_prefix("RESP ")?)?;
+    let mut guard = auth.lock().unwrap_or_else(PoisonError::into_inner);
+    let device_id = kil3_device(&guard, requested_id.as_deref(), &presented, &nonce)?;
+    guard.note_seen(&device_id);
+    let reply = match requested_id {
+        Some(_) => {
+            let name = guard
+                .devices
+                .iter()
+                .find(|device| device.id == device_id)
+                .map_or("", |device| device.name.as_str());
+            format!("OK device {device_id} {name}")
+        }
+        None => "OK device".to_owned(),
+    };
+    Some(Authenticated { reply, device_id })
 }
 
-/// `KIL1`: the code works once, ever, until a local reset. The new token's
-/// verifier is persisted before the token is handed out; if that write
-/// fails, the pairing does not happen.
-fn pair_with_code(code: &str, auth: &Mutex<Auth>) -> Option<String> {
+/// `KIL1`/`KIL4`: each pairing code works once, ever, until a local reset.
+/// The new device's verifier is persisted before the token is handed out; if
+/// that write fails, the pairing does not happen. Returns the token and the
+/// new device's id.
+fn pair_with_code(code: &str, name: &str, auth: &Mutex<Auth>) -> Option<(String, String)> {
     let mut guard = auth.lock().unwrap_or_else(PoisonError::into_inner);
-    if guard.verifier.is_some() {
+    if guard.devices.len() >= MAX_DEVICES {
         return None;
     }
-    if !constant_time_eq(code.as_bytes(), guard.code.as_bytes()) {
-        return None;
+    let mut matched = None;
+    for (index, pending) in guard.codes.iter().enumerate() {
+        if constant_time_eq(code.as_bytes(), pending.as_bytes()) {
+            matched.get_or_insert(index);
+        }
     }
+    let index = matched?;
     let token_bytes = random_bytes32().ok()?;
     let verifier = verifier_of(&token_bytes);
-    let snapshot = PairingState {
-        cert_der: Vec::new(),
-        key_der: Vec::new(),
-        fingerprint: guard.fingerprint.clone(),
-        fingerprint_bytes: guard.fingerprint_bytes,
-        code: guard.code.clone(),
-        verifier: Some(verifier),
+    let mut id = random_hex16().ok()?;
+    while guard.devices.iter().any(|device| device.id == id) {
+        id = random_hex16().ok()?;
+    }
+    let now = unix_now();
+    let device = Device {
+        id: id.clone(),
+        name: clean_name(name),
+        verifier,
+        created_at: now,
+        last_seen_at: now,
     };
-    save_pairing_file(&guard.dir, &snapshot).ok()?;
-    guard.verifier = Some(verifier);
-    Some(to_hex(&token_bytes))
+    let pending = guard.codes.remove(index);
+    guard.devices.push(device);
+    if let Err(err) = guard.save() {
+        log::warn!("bridge: could not persist the paired device: {err:#}");
+        guard.devices.pop();
+        guard.codes.insert(index, pending);
+        return None;
+    }
+    guard.revoked.insert(id.clone(), watch::channel(false).0);
+    Some((to_hex(&token_bytes), id))
 }
 
 /// `KIL2` legacy bearer: derive the verifier from the presented token and
-/// compare in constant time. The bridge holds no token plaintext.
-fn check_bearer(token: &str, auth: &Mutex<Auth>) -> bool {
-    let guard = auth.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(expected) = guard.verifier else {
-        return false;
-    };
-    decode_hex32(token).is_some_and(|bytes| constant_time_eq(&verifier_of(&bytes), &expected))
+/// compare against every device in constant time. The bridge holds no token
+/// plaintext.
+fn bearer_device(auth: &Auth, token: &str) -> Option<String> {
+    let bytes = decode_hex32(token)?;
+    let presented = verifier_of(&bytes);
+    let mut matched: Option<&Device> = None;
+    for device in &auth.devices {
+        if constant_time_diff(&presented, &device.verifier) == 0 {
+            matched = Some(device);
+        }
+    }
+    matched.map(|device| device.id.clone())
+}
+
+/// `KIL3`: matches the presented HMAC against every device (or only `id`),
+/// looping over all of them without an early exit. An id that names no device
+/// still costs one HMAC against a zero verifier, so ids cannot be probed by
+/// timing.
+fn kil3_device(
+    auth: &Auth,
+    id: Option<&str>,
+    presented: &[u8; 32],
+    nonce: &[u8; 32],
+) -> Option<String> {
+    let fp = &auth.fingerprint_bytes;
+    let mut matched: Option<String> = None;
+    let mut tried = false;
+    for device in &auth.devices {
+        if id.is_some_and(|wanted| device.id != wanted) {
+            continue;
+        }
+        tried = true;
+        let expected = kil3_response(&device.verifier, nonce, fp);
+        if constant_time_eq(presented, &expected) {
+            matched = Some(device.id.clone());
+        }
+    }
+    if !tried {
+        let expected = kil3_response(&[0u8; 32], nonce, fp);
+        let _ = std::hint::black_box(constant_time_eq(presented, &expected));
+        return None;
+    }
+    matched
 }
 
 /// The verifier/key bytes for a device token: SHA-256 of its 32 raw bytes.
@@ -1503,17 +2126,23 @@ fn decode_hex32(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Compares two byte slices without an early exit on the first difference.
-/// `verify_slices_are_equal` is deprecated in ring, and this is all we need.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+/// Compares two byte slices without an early exit on the first difference,
+/// returning the XOR accumulation (`0` when equal).
+fn constant_time_diff(a: &[u8], b: &[u8]) -> u8 {
     if a.len() != b.len() {
-        return false;
+        return 1;
     }
     let mut diff = 0u8;
     for (x, y) in a.iter().zip(b) {
         diff |= x ^ y;
     }
-    diff == 0
+    diff
+}
+
+/// Compares two byte slices without an early exit on the first difference.
+/// `verify_slices_are_equal` is deprecated in ring, and this is all we need.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    constant_time_diff(a, b) == 0
 }
 
 /// Prints the QR and the human-readable pairing details.
@@ -1529,7 +2158,7 @@ fn print_qr(payload: &str, code: &str, fingerprint: &str, dir: &Path, public: bo
     println!();
     println!("{image}");
     println!();
-    println!("Agent on Edge — direct connection");
+    println!("Kil Mobile — direct connection");
     println!("  pairing code:  {code}");
     println!("  fingerprint:  sha256:{fingerprint}");
     println!("  session dir:   {}", dir.display());
@@ -1545,7 +2174,7 @@ fn print_qr(payload: &str, code: &str, fingerprint: &str, dir: &Path, public: bo
         );
     }
     println!(
-        "  The code is spent by the first phone; the pairing persists across restarts until reset."
+        "  Each code pairs one device; added and paired devices persist across restarts until revoked or reset."
     );
     println!();
 }
@@ -1569,6 +2198,11 @@ fn random_bytes32() -> Result<[u8; 32]> {
 /// A 256-bit secret as 64 lowercase hex chars (pairing codes, device tokens).
 fn random_hex32() -> Result<String> {
     Ok(to_hex(&random_bytes32()?))
+}
+
+/// A device id: 64 random bits as 16 lowercase hex chars.
+fn random_hex16() -> Result<String> {
+    Ok(to_hex(&random_bytes32()?[..8]))
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -1599,16 +2233,31 @@ mod tests {
         "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd";
     const VECTOR_HMAC: &str = "959d4759b29834e5ad283c5092754532c28650d6db81406f786965127c000822";
 
-    fn auth_with(dir: &Path, code: &str, verifier: Option<[u8; 32]>) -> Mutex<Auth> {
+    fn auth_with(dir: &Path, codes: &[&str], devices: Vec<Device>) -> Mutex<Auth> {
         Mutex::new(Auth {
             dir: dir.to_owned(),
             fingerprint: VECTOR_FP.to_owned(),
             fingerprint_bytes: decode_hex32(VECTOR_FP).unwrap(),
-            code: code.to_owned(),
-            verifier,
+            codes: codes.iter().map(|code| (*code).to_owned()).collect(),
+            revoked: devices
+                .iter()
+                .map(|device| (device.id.clone(), watch::channel(false).0))
+                .collect(),
+            active: HashMap::new(),
+            devices,
             failures: HashMap::new(),
             global_failures: (0, std::time::Instant::now()),
         })
+    }
+
+    fn device(id: &str, name: &str, verifier_hex: &str) -> Device {
+        Device {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            verifier: decode_hex32(verifier_hex).unwrap(),
+            created_at: 0,
+            last_seen_at: 0,
+        }
     }
 
     fn scratch_dir(name: &str) -> PathBuf {
@@ -1621,29 +2270,45 @@ mod tests {
     #[test]
     fn kil1_spends_the_code_persists_only_the_verifier_and_kil2_reconnects() {
         let dir = scratch_dir("kil1");
-        let auth = auth_with(&dir, TEST_CODE, None);
-        let token = pair_with_code(TEST_CODE, &auth).expect("the code should work");
+        let auth = auth_with(&dir, &[TEST_CODE], Vec::new());
+        let (token, id) =
+            pair_with_code(TEST_CODE, "Tel de Tim", &auth).expect("the code should work");
         assert_eq!(token.len(), 64);
         assert!(decode_hex32(&token).is_some());
+        assert_eq!(id.len(), 16);
         // A second phone with the same QR is rejected, forever.
-        assert!(pair_with_code(TEST_CODE, &auth).is_none());
+        assert!(pair_with_code(TEST_CODE, "", &auth).is_none());
         // The issued token reconnects via the legacy bearer path.
-        assert!(check_bearer(&token, &auth));
-        assert!(!check_bearer(TEST_CODE, &auth));
+        assert_eq!(
+            bearer_device(&auth.lock().unwrap(), &token),
+            Some(id.clone())
+        );
+        assert_eq!(bearer_device(&auth.lock().unwrap(), TEST_CODE), None);
         // The verifier reached disk before the token was handed out, and the
         // token plaintext is nowhere in the persisted state.
         let persisted = std::fs::read_to_string(dir.join(PAIRING_FILE)).unwrap();
+        assert!(persisted.starts_with("v=2\n"));
         assert!(persisted.contains(&to_hex(&verifier_of(&decode_hex32(&token).unwrap()))));
+        assert!(persisted.contains(&format!("device={id} ")));
+        assert!(persisted.contains(" Tel de Tim\n"));
         assert!(!persisted.contains(&token), "no token plaintext on disk");
+        assert!(!persisted.contains("code="), "the spent code is gone");
+        let guard = auth.lock().unwrap();
+        assert_eq!(guard.devices.len(), 1);
+        assert_eq!(guard.devices[0].name, "Tel de Tim");
+        assert_eq!(guard.codes.len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_wrong_code_is_rejected_and_leaves_no_verifier() {
         let dir = scratch_dir("wrong");
-        let auth = auth_with(&dir, TEST_CODE, None);
-        assert!(pair_with_code("cdcd", &auth).is_none());
-        assert!(!check_bearer(TEST_CODE, &auth));
+        let auth = auth_with(&dir, &[TEST_CODE], Vec::new());
+        assert!(pair_with_code("cdcd", "", &auth).is_none());
+        assert!(bearer_device(&auth.lock().unwrap(), TEST_CODE).is_none());
+        let guard = auth.lock().unwrap();
+        assert!(guard.devices.is_empty());
+        assert_eq!(guard.codes, vec![TEST_CODE.to_owned()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1677,7 +2342,7 @@ mod tests {
     #[test]
     fn failure_delay_grows_after_the_budget_globally_and_per_ip() {
         let dir = scratch_dir("throttle");
-        let auth = auth_with(&dir, TEST_CODE, None);
+        let auth = auth_with(&dir, &[TEST_CODE], Vec::new());
         let now = std::time::Instant::now();
         let mut guard = auth.lock().unwrap_or_else(PoisonError::into_inner);
         // Five failures from five different IPs still trip the global ledger:
@@ -1760,10 +2425,12 @@ mod tests {
         // Reset is the only operation that repairs it, rotating the identity.
         let (second, _) = load_or_create_state(&dir, true).unwrap();
         assert_ne!(second.fingerprint, first.fingerprint);
-        assert_eq!(second.code.len(), 64);
+        assert_eq!(second.codes.len(), 1);
+        assert_eq!(second.codes[0].len(), 64);
+        assert!(second.devices.is_empty());
         let (third, _) = load_or_create_state(&dir, false).unwrap();
         assert_eq!(third.fingerprint, second.fingerprint);
-        assert_eq!(third.code, second.code);
+        assert_eq!(third.codes, second.codes);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -2054,5 +2721,523 @@ mod tests {
         // Hello answered, then a hangup on the declaration: no declaration is sent.
         let socket = fake_server("old", vec![vec![5, 0, 0, 0, 1, 2, 0, 0, 0]]);
         assert!(!server_tags_remote(&socket).await);
+    }
+
+    fn state_with(codes: Vec<String>, devices: Vec<Device>) -> PairingState {
+        PairingState {
+            cert_der: Vec::new(),
+            key_der: Vec::new(),
+            fingerprint: VECTOR_FP.to_owned(),
+            fingerprint_bytes: decode_hex32(VECTOR_FP).unwrap(),
+            codes,
+            devices,
+        }
+    }
+
+    #[test]
+    fn v1_with_a_verifier_migrates_to_a_device_without_revoking_it() {
+        let dir = scratch_dir("v1-verifier");
+        let (fresh, _) = load_or_create_state(&dir, false).unwrap();
+        let verifier = verifier_of(&decode_hex32(VECTOR_TOKEN).unwrap());
+        let v1 = format!(
+            "v=1\nfingerprint={}\ncode={TEST_CODE}\nverifier={}\n",
+            fresh.fingerprint,
+            to_hex(&verifier)
+        );
+        std::fs::write(dir.join(PAIRING_FILE), &v1).unwrap();
+
+        let (state, _acceptor) = load_or_create_state(&dir, false).unwrap();
+        assert_eq!(state.fingerprint, fresh.fingerprint, "identity untouched");
+        assert_eq!(state.devices.len(), 1);
+        assert_eq!(state.devices[0].id.len(), 16);
+        assert_eq!(state.devices[0].name, "iPhone");
+        assert_eq!(state.devices[0].verifier, verifier);
+        assert_eq!(state.devices[0].last_seen_at, 0);
+        assert!(state.codes.is_empty(), "the spent v=1 code stays spent");
+        assert_eq!(std::fs::read(dir.join(CERT_FILE)).unwrap(), fresh.cert_der);
+        assert_eq!(std::fs::read(dir.join(KEY_FILE)).unwrap(), fresh.key_der);
+        let text = std::fs::read_to_string(dir.join(PAIRING_FILE)).unwrap();
+        assert!(text.starts_with("v=2\n"), "rewritten as v=2 at once");
+        assert!(!text.contains("verifier="));
+        assert!(text.contains(&format!("device={} ", state.devices[0].id)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.join(PAIRING_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // The old token still passes bare KIL3 and KIL2.
+        let auth = Auth::from_state(&dir, &state);
+        let nonce = decode_hex32(VECTOR_NONCE).unwrap();
+        let answer = kil3_response(&verifier, &nonce, &state.fingerprint_bytes);
+        let id = kil3_device(&auth, None, &answer, &nonce).expect("bare KIL3 accepts it");
+        assert_eq!(id, state.devices[0].id);
+        assert_eq!(bearer_device(&auth, VECTOR_TOKEN), Some(id.clone()));
+        // The old KIL1 code stays rejected forever.
+        let auth = Mutex::new(auth);
+        assert!(pair_with_code(TEST_CODE, "", &auth).is_none());
+
+        // A second load is stable: no new device, no new identity.
+        let (again, _) = load_or_create_state(&dir, false).unwrap();
+        assert_eq!(again.devices.len(), 1);
+        assert_eq!(again.devices[0].id, id);
+        assert_eq!(again.devices[0].verifier, verifier);
+        assert_eq!(again.codes.len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v1_without_a_verifier_migrates_to_a_pending_code() {
+        let dir = scratch_dir("v1-unpaired");
+        let (fresh, _) = load_or_create_state(&dir, false).unwrap();
+        let v1 = format!(
+            "v=1\nfingerprint={}\ncode={TEST_CODE}\nverifier=\n",
+            fresh.fingerprint
+        );
+        std::fs::write(dir.join(PAIRING_FILE), &v1).unwrap();
+        let (state, _acceptor) = load_or_create_state(&dir, false).unwrap();
+        assert_eq!(state.fingerprint, fresh.fingerprint);
+        assert!(state.devices.is_empty());
+        assert_eq!(state.codes, vec![TEST_CODE.to_owned()]);
+        let text = std::fs::read_to_string(dir.join(PAIRING_FILE)).unwrap();
+        assert_eq!(
+            text,
+            format!("v=2\nfingerprint={}\ncode={TEST_CODE}\n", fresh.fingerprint)
+        );
+        let auth = Mutex::new(Auth::from_state(&dir, &state));
+        assert!(bearer_device(&auth.lock().unwrap(), TEST_CODE).is_none());
+        assert!(pair_with_code(TEST_CODE, "", &auth).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_round_trips_codes_and_devices() {
+        let id = "a".repeat(16);
+        let cert = vec![1u8];
+        let fp = to_hex(digest(&SHA256, &cert).as_ref());
+        let mut state = state_with(
+            vec![TEST_CODE.to_owned(), "cd".repeat(32)],
+            vec![device(&id, "Tim's iPhone", VECTOR_VERIFIER)],
+        );
+        state.cert_der = cert;
+        state.key_der = vec![2u8];
+        state.fingerprint = fp.clone();
+        let text = registry_text(&state.fingerprint, &state.codes, &state.devices);
+        let (parsed, migrated) =
+            parse_state(state.cert_der.clone(), state.key_der.clone(), &text, 0).unwrap();
+        assert!(!migrated);
+        assert_eq!(parsed.fingerprint, fp);
+        assert_eq!(parsed.codes, state.codes);
+        assert_eq!(parsed.devices.len(), 1);
+        assert_eq!(parsed.devices[0].id, id);
+        assert_eq!(parsed.devices[0].name, "Tim's iPhone");
+        assert_eq!(
+            parsed.devices[0].verifier,
+            decode_hex32(VECTOR_VERIFIER).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_registry_parser_is_strict() {
+        let cert = vec![1u8];
+        let key = vec![2u8];
+        let fp = to_hex(digest(&SHA256, &cert).as_ref());
+        let id = "a".repeat(16);
+        let good_device = format!("device={id} 1 2 {VECTOR_VERIFIER} iPhone");
+        let good = format!("v=2\nfingerprint={fp}\ncode={TEST_CODE}\n{good_device}\n");
+        let (parsed, migrated) = parse_state(cert.clone(), key.clone(), &good, 0).unwrap();
+        assert!(!migrated);
+        assert_eq!(parsed.devices.len(), 1);
+
+        let long_name = "n".repeat(MAX_NAME_BYTES + 1);
+        let bad = [
+            format!("v=2\nfingerprint={fp}\ncode={TEST_CODE}\nwhat=1\n"),
+            format!("v=3\nfingerprint={fp}\ncode={TEST_CODE}\n"),
+            format!("fingerprint={fp}\ncode={TEST_CODE}\n"),
+            format!("v=2\nfingerprint={fp}\nfingerprint={fp}\ncode={TEST_CODE}\n"),
+            format!("v=2\nfingerprint={fp}\n{good_device}\n{good_device}\n"),
+            format!("v=2\nfingerprint={fp}\nverifier=\n"),
+            format!("v=2\nfingerprint={fp}\ndevice={id} 1 2 zz iPhone\n"),
+            format!(
+                "v=2\nfingerprint={fp}\ndevice={} 1 2 {VECTOR_VERIFIER} iPhone\n",
+                "A".repeat(16)
+            ),
+            format!(
+                "v=2\nfingerprint={fp}\ndevice={} 1 2 {VECTOR_VERIFIER} iPhone\n",
+                "a".repeat(15)
+            ),
+            format!("v=2\nfingerprint={fp}\ndevice={id} x 2 {VECTOR_VERIFIER} iPhone\n"),
+            format!("v=2\nfingerprint={fp}\ndevice={id} 1 2 {VECTOR_VERIFIER} iPh\tone\n"),
+            format!("v=2\nfingerprint={fp}\ndevice={id} 1 2 {VECTOR_VERIFIER} {long_name}\n"),
+            format!("v=2\nfingerprint={fp}\ndevice={id} 1 2 {VECTOR_VERIFIER} \n"),
+            format!(
+                "v=2\nfingerprint={fp}\n{}",
+                format!("code={TEST_CODE}\n").repeat(MAX_PENDING_CODES + 1)
+            ),
+            format!("v=2\nfingerprint={fp}\ncode=nope\n"),
+            format!("v=1\nfingerprint={fp}\ncode={TEST_CODE}\n"),
+            format!("v=1\nfingerprint={fp}\ncode={TEST_CODE}\nverifier=\ncode={TEST_CODE}\n"),
+            format!("v=1\nfingerprint={fp}\ncode={TEST_CODE}\ncode={TEST_CODE}\nverifier=\n"),
+        ];
+        for (case, text) in bad.iter().enumerate() {
+            assert!(
+                parse_state(cert.clone(), key.clone(), text, 0).is_none(),
+                "case {case} is not silently repaired"
+            );
+        }
+
+        // A v=1 file's lines may come in any order.
+        let reordered =
+            format!("fingerprint={fp}\nverifier={VECTOR_VERIFIER}\ncode={TEST_CODE}\nv=1\n");
+        let (parsed, migrated) = parse_state(cert.clone(), key.clone(), &reordered, 0).unwrap();
+        assert!(migrated);
+        assert_eq!(parsed.devices.len(), 1);
+        assert_eq!(
+            parsed.devices[0].verifier,
+            decode_hex32(VECTOR_VERIFIER).unwrap()
+        );
+        assert_eq!(parsed.devices[0].name, DEFAULT_DEVICE_NAME);
+        assert_eq!(parsed.codes.len(), 0);
+
+        let mut many = format!("v=2\nfingerprint={fp}\n");
+        for index in 0..=MAX_DEVICES {
+            let _ = writeln!(many, "device={index:016x} 1 2 {VECTOR_VERIFIER} phone");
+        }
+        assert!(parse_state(cert, key, &many, 0).is_none());
+    }
+
+    #[test]
+    fn device_names_are_cleaned_and_capped() {
+        assert_eq!(clean_name(""), DEFAULT_DEVICE_NAME);
+        assert_eq!(clean_name("   "), DEFAULT_DEVICE_NAME);
+        assert_eq!(clean_name("  Tim's iPhone \n"), "Tim's iPhone");
+        assert_eq!(clean_name("a\tb\x7fc"), "abc");
+        assert_eq!(clean_name(&"x".repeat(100)).len(), MAX_NAME_BYTES);
+        let long = clean_name(&format!("{}é", "x".repeat(39)));
+        assert!(long.len() <= MAX_NAME_BYTES);
+        assert!(long.is_char_boundary(long.len()));
+    }
+
+    #[test]
+    fn pairing_caps_devices_and_pending_codes() {
+        let dir = scratch_dir("caps");
+        let auth = Mutex::new(Auth::from_state(&dir, &state_with(Vec::new(), Vec::new())));
+        for _ in 0..MAX_PENDING_CODES {
+            let code = auth.lock().unwrap().mint_code().expect("within the cap");
+            assert_eq!(code.len(), 64);
+        }
+        assert!(auth.lock().unwrap().mint_code().is_err(), "codes cap");
+
+        let devices: Vec<Device> = (0..MAX_DEVICES)
+            .map(|index| device(&format!("{index:016x}"), "phone", VECTOR_VERIFIER))
+            .collect();
+        let full = Mutex::new(Auth::from_state(
+            &dir,
+            &state_with(vec![TEST_CODE.to_owned()], devices),
+        ));
+        assert!(
+            pair_with_code(TEST_CODE, "", &full).is_none(),
+            "devices cap"
+        );
+        assert_eq!(
+            full.lock().unwrap().codes,
+            vec![TEST_CODE.to_owned()],
+            "the refused code stays pending"
+        );
+        let devices = full.lock().unwrap().devices.clone();
+        let full_codes = Mutex::new(Auth::from_state(&dir, &state_with(Vec::new(), devices)));
+        assert!(
+            full_codes.lock().unwrap().mint_code().is_err(),
+            "no code is minted when every device slot is taken"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kil3_selects_a_device_by_id_and_unknown_ids_cost_one_hmac() {
+        let dir = scratch_dir("kil3-multi");
+        let id_a = "aaaaaaaaaaaaaaaa";
+        let id_b = "bbbbbbbbbbbbbbbb";
+        let verifier_a = verifier_of(&decode_hex32(VECTOR_TOKEN).unwrap());
+        let verifier_b = verifier_of(&[0x11u8; 32]);
+        let auth = Auth::from_state(
+            &dir,
+            &state_with(
+                Vec::new(),
+                vec![
+                    device(id_a, "A", &to_hex(&verifier_a)),
+                    device(id_b, "B", &to_hex(&verifier_b)),
+                ],
+            ),
+        );
+        let nonce = decode_hex32(VECTOR_NONCE).unwrap();
+        let answer_a = kil3_response(&verifier_a, &nonce, &auth.fingerprint_bytes);
+        let answer_b = kil3_response(&verifier_b, &nonce, &auth.fingerprint_bytes);
+        assert_eq!(
+            kil3_device(&auth, None, &answer_a, &nonce),
+            Some(id_a.to_owned())
+        );
+        assert_eq!(
+            kil3_device(&auth, None, &answer_b, &nonce),
+            Some(id_b.to_owned())
+        );
+        assert_eq!(
+            kil3_device(&auth, Some(id_a), &answer_a, &nonce),
+            Some(id_a.to_owned())
+        );
+        assert_eq!(kil3_device(&auth, Some(id_a), &answer_b, &nonce), None);
+        assert_eq!(kil3_device(&auth, Some(id_b), &answer_a, &nonce), None);
+        assert_eq!(
+            kil3_device(&auth, Some("cccccccccccccccc"), &answer_a, &nonce),
+            None
+        );
+        assert_eq!(kil3_device(&auth, None, &[0u8; 32], &nonce), None);
+    }
+
+    #[test]
+    fn bearer_matches_any_device() {
+        let dir = scratch_dir("bearer-multi");
+        let token_a = VECTOR_TOKEN;
+        let token_b = "11".repeat(32);
+        let auth = Auth::from_state(
+            &dir,
+            &state_with(
+                Vec::new(),
+                vec![
+                    device(
+                        &"a".repeat(16),
+                        "A",
+                        &to_hex(&verifier_of(&decode_hex32(token_a).unwrap())),
+                    ),
+                    device(
+                        &"b".repeat(16),
+                        "B",
+                        &to_hex(&verifier_of(&decode_hex32(&token_b).unwrap())),
+                    ),
+                ],
+            ),
+        );
+        assert_eq!(bearer_device(&auth, token_a), Some("a".repeat(16)));
+        assert_eq!(bearer_device(&auth, &token_b), Some("b".repeat(16)));
+        assert_eq!(bearer_device(&auth, &"22".repeat(32)), None);
+        assert_eq!(bearer_device(&auth, "nope"), None);
+    }
+
+    #[test]
+    fn revoke_removes_only_that_device_and_signals_live_connections() {
+        let dir = scratch_dir("revoke");
+        let second_code = "cd".repeat(32);
+        let auth = Mutex::new(Auth::from_state(
+            &dir,
+            &state_with(vec![TEST_CODE.to_owned(), second_code.clone()], Vec::new()),
+        ));
+        let (token_a, id_a) = pair_with_code(TEST_CODE, "A", &auth).unwrap();
+        let (token_b, id_b) = pair_with_code(&second_code, "B", &auth).unwrap();
+        let mut live_a = auth.lock().unwrap().revoke_signal(&id_a);
+        assert!(!*live_a.borrow_and_update());
+
+        assert!(auth.lock().unwrap().revoke(&id_a).unwrap());
+        assert!(
+            *live_a.borrow_and_update(),
+            "the live connection is signalled"
+        );
+        let mut late = auth.lock().unwrap().revoke_signal(&id_a);
+        assert!(
+            *late.borrow_and_update(),
+            "a connection subscribed after the revoke is still cut"
+        );
+        let mut unknown = auth.lock().unwrap().revoke_signal("ffffffffffffffff");
+        assert!(*unknown.borrow_and_update());
+        assert!(bearer_device(&auth.lock().unwrap(), &token_a).is_none());
+        assert_eq!(
+            bearer_device(&auth.lock().unwrap(), &token_b),
+            Some(id_b.clone())
+        );
+        assert!(!auth.lock().unwrap().revoke(&id_a).unwrap(), "already gone");
+        let text = std::fs::read_to_string(dir.join(PAIRING_FILE)).unwrap();
+        assert!(text.contains(&id_b));
+        assert!(!text.contains(&id_a));
+        assert!(!text.contains(&token_a));
+        assert!(!text.contains(&token_b));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn devices_report_online_while_an_authenticated_connection_is_open() {
+        let dir = scratch_dir("online");
+        let auth = Mutex::new(Auth::from_state(
+            &dir,
+            &state_with(vec![TEST_CODE.to_owned()], Vec::new()),
+        ));
+        let (_token, id) = pair_with_code(TEST_CODE, "Phone", &auth).unwrap();
+        assert!(!auth.lock().unwrap().info()[0].online);
+        {
+            let mut guard = auth.lock().unwrap();
+            guard.note_connected(&id);
+            assert!(guard.info()[0].online);
+            guard.note_connected(&id);
+        }
+        assert!(
+            auth.lock().unwrap().info()[0].online,
+            "still one connection open"
+        );
+        {
+            let mut guard = auth.lock().unwrap();
+            guard.note_disconnected(&id);
+            assert!(guard.info()[0].online);
+            guard.note_disconnected(&id);
+            assert!(!guard.info()[0].online);
+        }
+        assert!(!auth.lock().unwrap().info()[0].online);
+    }
+
+    #[test]
+    fn last_seen_is_written_at_most_once_per_minute() {
+        let dir = scratch_dir("last-seen");
+        let id = "a".repeat(16);
+        let mut auth = Auth::from_state(
+            &dir,
+            &state_with(Vec::new(), vec![device(&id, "A", VECTOR_VERIFIER)]),
+        );
+        auth.note_seen(&id);
+        let first = auth.devices[0].last_seen_at;
+        assert!(first > 0);
+        let text = std::fs::read_to_string(dir.join(PAIRING_FILE)).unwrap();
+        assert!(text.contains(&format!("device={id} 0 {first} ")));
+        auth.note_seen(&id);
+        assert_eq!(
+            auth.devices[0].last_seen_at, first,
+            "not rewritten within a minute"
+        );
+
+        auth.devices[0].last_seen_at = first.saturating_sub(LAST_SEEN_WRITE_SECS + 1);
+        auth.note_seen(&id);
+        let second = auth.devices[0].last_seen_at;
+        assert!(second >= first, "rewritten once a minute has passed");
+        let text = std::fs::read_to_string(dir.join(PAIRING_FILE)).unwrap();
+        assert!(text.contains(&format!("device={id} 0 {second} ")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_saves_only_the_pairing_file_and_never_rotates_the_identity() {
+        let dir = scratch_dir("save-only");
+        let (state, _) = load_or_create_state(&dir, false).unwrap();
+        let cert = std::fs::read(dir.join(CERT_FILE)).unwrap();
+        let key = std::fs::read(dir.join(KEY_FILE)).unwrap();
+        let auth = Mutex::new(Auth::from_state(&dir, &state));
+        let code = state.codes[0].clone();
+        let (token, id) = pair_with_code(&code, "Phone", &auth).unwrap();
+        let text = std::fs::read_to_string(dir.join(PAIRING_FILE)).unwrap();
+        assert!(text.starts_with("v=2\n"));
+        assert!(text.contains(&format!("device={id} ")));
+        assert!(!text.contains(&token), "no token plaintext on disk");
+        assert_eq!(std::fs::read(dir.join(CERT_FILE)).unwrap(), cert);
+        assert_eq!(std::fs::read(dir.join(KEY_FILE)).unwrap(), key);
+
+        auth.lock().unwrap().rename(&id, "Renamed").unwrap();
+        assert_eq!(auth.lock().unwrap().devices[0].name, "Renamed");
+        assert_eq!(std::fs::read(dir.join(CERT_FILE)).unwrap(), cert);
+        assert_eq!(std::fs::read(dir.join(KEY_FILE)).unwrap(), key);
+        assert!(auth.lock().unwrap().revoke(&id).unwrap());
+        assert_eq!(std::fs::read(dir.join(CERT_FILE)).unwrap(), cert);
+        assert_eq!(std::fs::read(dir.join(KEY_FILE)).unwrap(), key);
+        let text = std::fs::read_to_string(dir.join(PAIRING_FILE)).unwrap();
+        assert_eq!(text.lines().count(), 2, "only the header remains");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hostname_is_sanitized_when_present() {
+        if let Some(name) = mac_name() {
+            assert_ne!(name, "");
+            assert!(name.len() <= 32);
+            assert!(
+                name.chars()
+                    .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-'))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_that_exits_on_its_own_reports_an_error() {
+        let error = Arc::new(Mutex::new(None));
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 3"])
+            .spawn()
+            .unwrap();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        wait_on_tunnel(child, stop_rx, Arc::clone(&error)).await;
+        let message = error
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the error slot is set");
+        assert!(message.contains("Cloudflare Tunnel"), "{message}");
+        assert!(message.contains("exited"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn stopping_the_tunnel_is_not_an_error() {
+        let error = Arc::new(Mutex::new(None));
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .spawn()
+            .unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(wait_on_tunnel(child, stop_rx, Arc::clone(&error)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop_tx.send(true).unwrap();
+        task.await.unwrap();
+        assert_eq!(*error.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn qr_mac_names_are_sanitized_and_optional() {
+        assert_eq!(
+            sanitize_hostname("Tims-MacBook-Pro.local\n").as_deref(),
+            Some("tims-macbook-prolocal")
+        );
+        assert_eq!(sanitize_hostname("Tim's Mac!").as_deref(), Some("timsmac"));
+        assert_eq!(sanitize_hostname("   "), None);
+        assert_eq!(sanitize_hostname("..."), None);
+        assert_eq!(sanitize_hostname(&"A".repeat(64)).unwrap().len(), 32);
+
+        let base = QrBase {
+            host: "192.168.1.10".to_owned(),
+            port: 48231,
+            lan_host: "192.168.1.10".to_owned(),
+            tls_port: 48231,
+            public: false,
+            fingerprint: VECTOR_FP.to_owned(),
+            name: Some("tims-mac".to_owned()),
+        };
+        let qr = build_qr(&base, TEST_CODE);
+        assert_eq!(
+            qr.url,
+            format!(
+                "kil://192.168.1.10:48231?code={TEST_CODE}&fp=sha256:{VECTOR_FP}&v=1&name=tims-mac"
+            )
+        );
+        assert_eq!(qr.host, "192.168.1.10");
+        assert_eq!(qr.port, 48231);
+        let unnamed = QrBase {
+            name: None,
+            ..base.clone()
+        };
+        assert!(!build_qr(&unnamed, TEST_CODE).url.contains("name="));
+        let public = QrBase {
+            public: true,
+            host: "kil.example.com".to_owned(),
+            port: 443,
+            ..base
+        };
+        let url = build_qr(&public, TEST_CODE).url;
+        assert!(url.starts_with("kil://kil.example.com:443?"));
+        assert!(url.contains("&tun=ws&lan=192.168.1.10:48231&name=tims-mac"));
     }
 }

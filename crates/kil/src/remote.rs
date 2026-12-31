@@ -1,4 +1,4 @@
-//! The Agent on Edge bridge, owned by the app rather than the Settings window:
+//! The Kil Mobile bridge, owned by the app rather than the Settings window:
 //! the QR it shows stays valid until the bridge is switched off, not until the
 //! panel that showed it is closed (DESIGN.md §14.4). Kil ▸ Quit and Kil ▸
 //! Restart stop it like any other job.
@@ -71,7 +71,7 @@ impl Remote {
         self.starting = false;
         match started {
             Ok(bridge) => self.bridge = Some(bridge),
-            Err(err) => log::error!("Agent on Edge bridge did not auto-start: {err}"),
+            Err(err) => log::error!("Kil Mobile bridge did not auto-start: {err}"),
         }
     }
 }
@@ -127,7 +127,7 @@ pub fn init(cx: &mut App) {
     if settings.remote_enabled {
         match bridge_config(&settings, settings.remote_public, false) {
             Some(config) => start_deferred(&config, cx),
-            None => log::error!("Agent on Edge bridge did not auto-start: no session dir"),
+            None => log::error!("Kil Mobile bridge did not auto-start: no session dir"),
         }
     }
     cx.on_app_quit(|cx| {

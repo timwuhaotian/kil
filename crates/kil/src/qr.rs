@@ -1,4 +1,4 @@
-//! Turn an Agent on Edge pairing URL into a GPUI-renderable QR image.
+//! Turn a Kil Mobile pairing URL into a GPUI-renderable QR image.
 
 use std::sync::Arc;
 

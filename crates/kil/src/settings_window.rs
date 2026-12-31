@@ -10,6 +10,7 @@ use gpui::{
     PathPromptOptions, RenderImage, SharedString, Stateful, Subscription, Task, TitlebarOptions,
     Window, WindowBounds, WindowOptions, actions, div, img, point, prelude::*, px, size,
 };
+use kil_remote::DeviceInfo;
 
 use crate::{
     config,
@@ -67,6 +68,10 @@ pub fn open(cx: &mut App) {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent UI flags: settings recording, update check, and the remote panel's state"
+)]
 pub struct SettingsWindow {
     focus_handle: FocusHandle,
     /// What `config.toml` holds, not the live font zoom.
@@ -87,16 +92,24 @@ pub struct SettingsWindow {
     /// Check Now is waiting on its update check.
     checking_update: bool,
     remote_qr: Option<Arc<RenderImage>>,
+    /// The code the QR bitmap shows; `None` once every pairing code is spent.
     remote_code: Option<String>,
     remote_fingerprint: Option<String>,
     remote_public: bool,
-    remote_paired: bool,
+    /// The bridge was ready and its device list read at least once.
+    remote_ready: bool,
+    /// The paired phones, as the bridge lists them (never their verifiers).
+    remote_devices: Vec<DeviceInfo>,
+    /// A problem with the last Add device / Revoke click, shown under the panel.
+    remote_notice: Option<SharedString>,
     remote_error: Option<SharedString>,
     /// The Remote section's warning, set when the QR lands: the session server
     /// is from before the presence frames, so it marks no pane.
     remote_warning: Option<&'static str>,
     /// The loop that watches the bridge while it runs; dropped with the bridge.
     remote_task: Option<Task<()>>,
+    /// Whether the watch loop is still running; it ends with the window or an error.
+    remote_watching: bool,
     /// The QR's render, on a background executor; dropped with the bridge.
     remote_qr_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -164,10 +177,13 @@ impl SettingsWindow {
             remote_code: None,
             remote_fingerprint: None,
             remote_public,
-            remote_paired: false,
+            remote_ready: false,
+            remote_devices: Vec::new(),
+            remote_notice: None,
             remote_error: None,
             remote_warning: None,
             remote_task: None,
+            remote_watching: false,
             remote_qr_task: None,
             _subscriptions: subscriptions,
         };
@@ -648,6 +664,16 @@ fn pressed(color: Hsla) -> Hsla {
     }
 }
 
+/// A short status line under the QR or device list.
+fn remote_message(text: impl Into<SharedString>, color: Hsla) -> AnyElement {
+    div()
+        .py_1()
+        .text_size(px(11.))
+        .text_color(color)
+        .child(text.into())
+        .into_any_element()
+}
+
 /// The Remote section's warning when the session server is too old to report a
 /// phone: `None` when it reports one. Pure, so the mapping is unit-tested
 /// without a server.
@@ -656,6 +682,69 @@ fn stale_server_warning(stale: bool) -> Option<&'static str> {
         "Kil's session server is from an older Kil, so a phone won't be marked on your panes. \
          Kil ▸ Restart brings up the new server.",
     )
+}
+
+/// `name · paired <date> · online` (or `last seen <relative>`) for a paired device row.
+fn device_line(device: &DeviceInfo, now: u64) -> String {
+    let status = if device.online {
+        "online".to_owned()
+    } else {
+        format!("last seen {}", relative_time(device.last_seen_at, now))
+    };
+    format!(
+        "{} · paired {} · {status}",
+        device.name,
+        format_date(device.created_at)
+    )
+}
+
+/// A unix timestamp in seconds as `YYYY-MM-DD` (UTC); "unknown" for 0.
+fn format_date(unix: u64) -> String {
+    if unix == 0 {
+        return "unknown".to_owned();
+    }
+    let days = i64::try_from(unix / 86_400).unwrap_or(i64::MAX);
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Days since 1970-01-01 to `(year, month, day)` (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    (
+        year,
+        u32::try_from(month).unwrap_or(1),
+        u32::try_from(day).unwrap_or(1),
+    )
+}
+
+/// `at` (unix seconds) relative to `now`: never, just now, 5m ago, 3h ago, 2d ago.
+fn relative_time(at: u64, now: u64) -> String {
+    if at == 0 {
+        return "never".to_owned();
+    }
+    let elapsed = now.saturating_sub(at);
+    match elapsed {
+        0..=59 => "just now".to_owned(),
+        60..=3_599 => format!("{}m ago", elapsed / 60),
+        3_600..=86_399 => format!("{}h ago", elapsed / 3_600),
+        _ => format!("{}d ago", elapsed / 86_400),
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// A settings row; clicking `label_for`'s label focuses its field.
@@ -1047,21 +1136,21 @@ impl SettingsWindow {
         ]
     }
 
-    /// The "Agent on Edge remote" section: enable the bridge, choose public
-    /// mode, and once running show the QR, pairing code and connection state.
+    /// The "Kil Mobile remote" section: enable the bridge, choose public mode, and once
+    /// running show the QR, pairing code, paired devices and connection state.
     fn remote_rows(&self, c: Colors, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let on = cx.global::<Remote>().on();
         let mut rows = vec![
             row(
-                "Agent on Edge remote",
+                "Kil Mobile remote",
                 Some(if on {
-                    "Scan the QR with the iPhone app"
+                    "Scan the QR with the Kil Mobile app"
                 } else {
-                    "Show a QR for Agent on Edge to scan"
+                    "Show a QR for Kil Mobile to scan"
                 }),
                 c,
                 None,
-                toggle("agent-on-edge-remote", on, c).on_click(cx.listener(
+                toggle("kil-mobile-remote", on, c).on_click(cx.listener(
                     |this, _: &ClickEvent, window, cx| {
                         this.cancel_recording(cx);
                         this.remote_set_enabled(!cx.global::<Remote>().on(), window, cx);
@@ -1103,88 +1192,219 @@ impl SettingsWindow {
         ];
 
         if on {
-            if let Some(image) = self.remote_qr.as_ref() {
-                rows.push(self.remote_qr(image, c, cx));
+            if self.remote_ready || self.remote_qr.is_some() || self.remote_code.is_some() {
+                rows.push(self.remote_qr(c, cx));
                 if let Some(warning) = self.remote_warning {
-                    rows.push(
-                        div()
-                            .py_1()
-                            .text_size(px(11.))
-                            .text_color(c.error)
-                            .child(warning)
-                            .into_any_element(),
-                    );
+                    rows.push(remote_message(warning, c.error));
+                }
+                if let Some(notice) = self.remote_notice.as_ref() {
+                    rows.push(remote_message(notice.clone(), c.error));
+                }
+                if let Some(err) = self.remote_error.as_ref() {
+                    rows.push(remote_message(err.clone(), c.error));
                 }
             } else if let Some(err) = self.remote_error.as_ref() {
-                rows.push(
-                    div()
-                        .py_1()
-                        .text_size(px(11.))
-                        .text_color(c.error)
-                        .child(err.clone())
-                        .into_any_element(),
-                );
+                rows.push(remote_message(err.clone(), c.error));
             } else {
-                rows.push(
-                    div()
-                        .py_1()
-                        .text_size(px(11.))
-                        .text_color(c.muted)
-                        .child("Starting…")
-                        .into_any_element(),
-                );
+                rows.push(remote_message("Starting…", c.muted));
             }
         }
         rows
     }
 
-    /// The running bridge's QR, pairing code, connection state, and the
-    /// pairing-reset button.
-    fn remote_qr(&self, image: &Arc<RenderImage>, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    /// The running bridge's QR (only while a pairing code is pending), pending code,
+    /// fingerprint, paired devices and the pairing buttons.
+    fn remote_qr(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let mut column = div().flex().flex_col().items_center().gap_1().py_2();
+        if let (Some(image), Some(code)) = (self.remote_qr.as_ref(), self.remote_code.as_ref()) {
+            column = column
+                .child(
+                    img(ImageSource::Render(image.clone()))
+                        .w(px(220.))
+                        .h(px(220.)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(c.muted)
+                        .child(format!("Pairing code: {code}")),
+                );
+        } else if let Some(code) = self.remote_code.as_ref() {
+            column = column.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(c.muted)
+                    .child(format!("Pairing code: {code}")),
+            );
+        } else if self.remote_ready {
+            column = column.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(c.muted)
+                    .child("All pairing codes used — Add device for a new QR")
+                    .debug_selector(|| "remote-no-codes".to_owned()),
+            );
+        }
+        column = column.child(div().text_size(px(11.)).text_color(c.muted).child(format!(
+            "Fingerprint: sha256:{}",
+            self.remote_fingerprint.as_deref().unwrap_or("…")
+        )));
+        column = column.child(self.remote_device_list(c, cx));
+        column = column.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    button("remote-add-device", "Add device", c)
+                        .text_size(px(11.))
+                        .debug_selector(|| "remote-add-device".to_owned())
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.cancel_recording(cx);
+                            this.remote_add_device(window, cx);
+                        })),
+                )
+                .child(
+                    // Revokes every device and rotates the certificate, code and port.
+                    button("remote-new-qr", "Reset pairing", c)
+                        .text_size(px(11.))
+                        .debug_selector(|| "remote-new-qr".to_owned())
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.cancel_recording(cx);
+                            this.remote_restart(window, cx, true);
+                        })),
+                ),
+        );
+        column.into_any_element()
+    }
+
+    /// The paired phones, each line naming when it paired and was last seen, with a
+    /// Revoke button; a placeholder when there are none yet.
+    fn remote_device_list(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        if self.remote_devices.is_empty() {
+            return div()
+                .text_size(px(11.))
+                .text_color(c.muted)
+                .child("No devices paired yet.")
+                .debug_selector(|| "remote-no-devices".to_owned())
+                .into_any_element();
+        }
+        let now = unix_now();
         div()
             .flex()
             .flex_col()
-            .items_center()
             .gap_1()
-            .py_2()
-            .child(
-                img(ImageSource::Render(image.clone()))
-                    .w(px(220.))
-                    .h(px(220.)),
-            )
-            .child(div().text_size(px(11.)).text_color(c.muted).child(format!(
-                "Pairing code: {}",
-                self.remote_code.as_deref().unwrap_or("…")
-            )))
-            .child(div().text_size(px(11.)).text_color(c.muted).child(format!(
-                "Fingerprint: sha256:{}",
-                self.remote_fingerprint.as_deref().unwrap_or("…")
-            )))
-            .child(
+            .w_full()
+            .children(self.remote_devices.iter().map(|device| {
+                let id = device.id.clone();
+                let row_selector = format!("remote-device-{}", device.id);
+                let revoke_selector = format!("remote-revoke-{}", device.id);
                 div()
-                    .text_size(px(11.))
-                    .text_color(if self.remote_paired {
-                        c.accent
-                    } else {
-                        c.muted
-                    })
-                    .child(if self.remote_paired {
-                        "● Paired — reconnects without scanning"
-                    } else {
-                        "○ Waiting for scan…"
-                    }),
-            )
-            .child(
-                // Pairing persists across restarts, so this is the revoke: a
-                // fresh certificate and code, and the old phone is cut off.
-                button("remote-new-qr", "Reset pairing", c)
-                    .text_size(px(11.))
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.cancel_recording(cx);
-                        this.remote_restart(window, cx, true);
-                    })),
-            )
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(11.))
+                            .text_color(c.text)
+                            .child(device_line(device, now)),
+                    )
+                    .child(
+                        button(
+                            ElementId::Name(format!("remote-revoke-{}", device.id).into()),
+                            "Revoke",
+                            c,
+                        )
+                        .text_size(px(11.))
+                        .debug_selector(move || revoke_selector)
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                this.cancel_recording(cx);
+                                this.remote_revoke(&id, cx);
+                            },
+                        )),
+                    )
+                    .debug_selector(move || row_selector)
+                    .into_any_element()
+            }))
             .into_any_element()
+    }
+
+    /// Mints one more one-time code for a new phone without revoking anyone, and shows its
+    /// QR at once.
+    fn remote_add_device(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bridge) = cx.global::<Remote>().bridge().cloned() else {
+            return;
+        };
+        match bridge.add_device() {
+            Ok(qr) => {
+                self.remote_notice = None;
+                self.remote_error = None;
+                self.remote_ready = true;
+                self.remote_warning = stale_server_warning(!bridge.reports_presence());
+                self.render_qr(qr.url, qr.code, qr.fingerprint, cx);
+                self.remote_devices = bridge.devices();
+                self.remote_watch(window, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.remote_notice = Some(format!("Couldn't add a device: {err:#}").into());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Revokes one paired phone and refreshes the list.
+    fn remote_revoke(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(bridge) = cx.global::<Remote>().bridge().cloned() else {
+            return;
+        };
+        match bridge.revoke_device(id) {
+            Ok(true) => self.remote_notice = None,
+            Ok(false) => {
+                self.remote_notice = Some("That device was already gone.".into());
+            }
+            Err(err) => {
+                self.remote_notice = Some(format!("Couldn't revoke the device: {err:#}").into());
+            }
+        }
+        self.remote_devices = bridge.devices();
+        cx.notify();
+    }
+
+    /// Draws `url` for `code` on a background executor (a quarter-million pixel writes,
+    /// DESIGN.md §6.4), replacing any render in flight. A QR whose code is spent before it
+    /// lands is dropped.
+    fn render_qr(
+        &mut self,
+        url: String,
+        code: String,
+        fingerprint: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_qr = None;
+        self.remote_code = Some(code.clone());
+        self.remote_fingerprint = Some(fingerprint);
+        self.remote_qr_task = Some(cx.spawn(async move |this, cx| {
+            let image = cx
+                .background_executor()
+                .spawn(async move { qr::qr_render_image(&url) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.remote_qr_task = None;
+                if this.remote_code.as_deref() != Some(code.as_str()) {
+                    return;
+                }
+                match image {
+                    Ok(image) => this.remote_qr = Some(image),
+                    Err(err) => this.remote_error = Some(err),
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// The user's bridge toggle: persists `remote_enabled` to match. The
@@ -1222,8 +1442,11 @@ impl SettingsWindow {
                 self.remote_qr = None;
                 self.remote_code = None;
                 self.remote_fingerprint = None;
+                self.remote_ready = false;
+                self.remote_devices.clear();
+                self.remote_notice = None;
                 self.remote_error = None;
-                self.remote_paired = false;
+                self.remote_qr_task = None;
                 cx.notify();
                 self.remote_watch(window, cx);
                 true
@@ -1236,14 +1459,15 @@ impl SettingsWindow {
         }
     }
 
-    /// Watches the bridge while it runs: materializes the QR once it is ready,
-    /// and keeps the paired indicator true. Started when the bridge starts and
-    /// when a panel opens on a bridge that already runs — the bridge is the
-    /// app's, so the panel may not be what started it.
+    /// Watches the bridge while it runs: draws the QR while a code is pending and keeps the
+    /// paired device list fresh. Started when the bridge starts, when the panel opens on a
+    /// bridge that already runs — the bridge is the app's, so the panel may not be what
+    /// started it — and when Add device resumes a settled watch.
     fn remote_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.remote_task.is_some() {
+        if self.remote_watching {
             return;
         }
+        self.remote_watching = true;
         let weak = cx.entity().downgrade();
         self.remote_task = Some(window.spawn(cx, async move |async_cx| {
             loop {
@@ -1251,18 +1475,18 @@ impl SettingsWindow {
                     .update(|_, cx| {
                         weak.update(cx, |this, cx| {
                             if !cx.global::<Remote>().on() {
+                                this.remote_watching = false;
                                 return None;
                             }
                             this.remote_poll(cx);
-                            // Steady — the QR is up and the phone has paired, or an error
-                            // settled it — ends the poll: an open panel on a running bridge
-                            // then costs no wakeups at all (DESIGN.md §6.4). Until then the
-                            // QR waits on the bridge (fast) and the pairing on a human scan
-                            // (slow).
+                            // The panel stays open while the user looks: keep the
+                            // device list fresh so online state and last-seen stay
+                            // accurate; the task ends with the window.
                             if this.remote_steady() {
+                                this.remote_watching = false;
                                 return None;
                             }
-                            Some(if this.remote_qr.is_some() {
+                            Some(if this.remote_ready {
                                 Duration::from_secs(2)
                             } else {
                                 Duration::from_millis(500)
@@ -1279,9 +1503,10 @@ impl SettingsWindow {
         }));
     }
 
-    /// The watch's end: nothing about the bridge can change what the panel draws any more.
+    /// The watch's end: only an error settles the panel; while the bridge runs the
+    /// device list keeps refreshing so online state and last-seen stay accurate.
     fn remote_steady(&self) -> bool {
-        self.remote_error.is_some() || (self.remote_qr.is_some() && self.remote_paired)
+        self.remote_error.is_some()
     }
 
     fn remote_stop_inner(&mut self, cx: &mut Context<Self>) {
@@ -1289,13 +1514,16 @@ impl SettingsWindow {
         // Dropping the task ends the loop at once; leaving it to notice the
         // bridge is gone would run two loops after a restart.
         self.remote_task = None;
+        self.remote_watching = false;
         self.remote_qr_task = None;
         self.remote_warning = None;
         self.remote_qr = None;
         self.remote_code = None;
         self.remote_fingerprint = None;
+        self.remote_ready = false;
+        self.remote_devices.clear();
+        self.remote_notice = None;
         self.remote_error = None;
-        self.remote_paired = false;
         cx.notify();
     }
 
@@ -1310,52 +1538,46 @@ impl SettingsWindow {
         }
     }
 
-    /// Called on a timer while the bridge runs: materialize the QR once it is
-    /// ready and refresh the paired indicator.
+    /// Called on a timer while the bridge runs: draw the QR while a code is pending and
+    /// refresh the paired device list.
     fn remote_poll(&mut self, cx: &mut Context<Self>) {
         let Some(bridge) = cx.global::<Remote>().bridge().cloned() else {
             return;
         };
-        if self.remote_qr.is_none()
-            && self.remote_qr_task.is_none()
-            && let Some(qr) = bridge.qr()
-        {
-            // Asked once, the first time the QR lands: the bridge publishes it only
-            // with the server up, so this reads a live answer. A server from before
-            // the presence frames reports no phone, however the phone itself does.
+        if bridge.is_ready() {
+            self.remote_ready = true;
+            // Asked the first time the bridge is up: the bridge publishes its QR only with
+            // the server up, so this reads a live answer. A server from before the presence
+            // frames reports no phone, however the phone itself does.
             self.remote_warning = stale_server_warning(!bridge.reports_presence());
-            let (url, code, fingerprint) = (qr.url, qr.code, qr.fingerprint);
-            // The bitmap is a quarter-million pixel writes: on a background executor,
-            // like everything else that can wait (DESIGN.md §6.4).
-            self.remote_qr_task = Some(cx.spawn(async move |this, cx| {
-                let image = cx
-                    .background_executor()
-                    .spawn(async move { qr::qr_render_image(&url) })
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    this.remote_qr_task = None;
-                    match image {
-                        Ok(image) => {
-                            this.remote_qr = Some(image);
-                            this.remote_code = Some(code);
-                            this.remote_fingerprint = Some(fingerprint);
-                        }
-                        Err(err) => this.remote_error = Some(err),
+            match bridge.qr() {
+                Some(qr) => {
+                    if self.remote_code.as_deref() != Some(qr.code.as_str())
+                        && self.remote_qr_task.is_none()
+                    {
+                        self.render_qr(qr.url, qr.code, qr.fingerprint, cx);
+                        cx.notify();
                     }
-                    cx.notify();
-                });
-            }));
-            cx.notify();
+                }
+                None => {
+                    if self.remote_code.take().is_some() {
+                        // Every pending code was spent: the QR goes away, and a render in
+                        // flight for one of them is dropped.
+                        self.remote_qr_task = None;
+                        cx.notify();
+                    }
+                }
+            }
+            let devices = bridge.devices();
+            if devices != self.remote_devices {
+                self.remote_devices = devices;
+                cx.notify();
+            }
         }
         if let Some(err) = bridge.error()
             && self.remote_error.is_none()
         {
             self.remote_error = Some(err.into());
-            cx.notify();
-        }
-        let paired = bridge.paired();
-        if paired != self.remote_paired {
-            self.remote_paired = paired;
             cx.notify();
         }
     }
@@ -1421,7 +1643,7 @@ impl Render for SettingsWindow {
                     .child(section("FONT", c, font))
                     .child(section("KEYBOARD", c, keyboard))
                     .child(section("TERMINAL", c, terminal))
-                    .child(section("AGENT ON EDGE", c, remote))
+                    .child(section("KIL MOBILE", c, remote))
                     .child(section("UPDATES", c, updates))
                     .child(section("FILES", c, files)),
             )
@@ -1441,7 +1663,7 @@ impl Render for SettingsWindow {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Modifiers, TestAppContext, WindowHandle};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowHandle};
 
     use super::*;
 
@@ -1467,6 +1689,218 @@ mod tests {
             stale_server_warning(true).is_some_and(|warning| warning.contains("Restart")),
             "the warning says the marks are missing and names the remedy"
         );
+    }
+
+    #[test]
+    fn a_device_row_shows_its_name_pairing_date_and_last_seen() {
+        let device = DeviceInfo {
+            id: "0123456789abcdef".to_owned(),
+            name: "iPhone".to_owned(),
+            created_at: 1_700_000_000,
+            last_seen_at: 1_700_000_060,
+            online: false,
+        };
+        assert_eq!(
+            device_line(&device, 1_700_000_360),
+            "iPhone · paired 2023-11-14 · last seen 5m ago"
+        );
+        let online = DeviceInfo {
+            online: true,
+            ..device
+        };
+        assert_eq!(
+            device_line(&online, 1_700_000_360),
+            "iPhone · paired 2023-11-14 · online"
+        );
+    }
+
+    #[test]
+    fn dates_and_relative_times_read_naturally() {
+        assert_eq!(format_date(0), "unknown");
+        assert_eq!(format_date(1_700_000_000), "2023-11-14");
+        assert_eq!(relative_time(0, 1_700_000_000), "never");
+        assert_eq!(relative_time(1_700_000_000, 1_700_000_010), "just now");
+        assert_eq!(relative_time(1_700_000_000, 1_700_000_300), "5m ago");
+        assert_eq!(relative_time(1_700_000_000, 1_700_007_200), "2h ago");
+        assert_eq!(relative_time(1_700_000_000, 1_700_172_800), "2d ago");
+    }
+
+    #[gpui::test]
+    fn the_remote_panel_should_show_the_qr_while_a_code_is_pending(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("kil-settings-{}-remote", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        kil_term::server::serve_in_thread(&dir).unwrap();
+        let config = kil_remote::Config {
+            dir,
+            port: 0,
+            host: Some("127.0.0.1".to_owned()),
+            launcher: None,
+            public: false,
+            tunnel_hostname: None,
+            tunnel_token: None,
+            reset_pairing: true,
+        };
+        let settings = settings_window(cx);
+        let mut visual = VisualTestContext::from_window(settings.into(), cx);
+        cx.update(|cx| {
+            cx.global_mut::<Remote>().start(&config).unwrap();
+        });
+        for _ in 0..500 {
+            if cx.update(|cx| {
+                cx.global::<Remote>()
+                    .bridge()
+                    .is_some_and(|bridge| bridge.is_ready())
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        settings
+            .update(&mut visual, |this, _, cx| this.remote_poll(cx))
+            .unwrap();
+        for _ in 0..500 {
+            visual.run_until_parked();
+            if settings
+                .read_with(&visual, |this, _| this.remote_qr.is_some())
+                .unwrap()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            settings
+                .read_with(&visual, |this, _| this.remote_code.is_some())
+                .unwrap(),
+            "a pending code shows its QR"
+        );
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("remote-add-device").is_some());
+        assert!(visual.debug_bounds("remote-new-qr").is_some());
+        assert!(visual.debug_bounds("remote-no-codes").is_none());
+        assert!(visual.debug_bounds("remote-no-devices").is_some());
+
+        // All codes spent and one phone paired: the QR hides, the message and the device
+        // row show, and the watch can settle.
+        settings
+            .update(&mut visual, |this, _, cx| {
+                this.remote_code = None;
+                this.remote_devices = vec![DeviceInfo {
+                    id: "0123456789abcdef".to_owned(),
+                    name: "iPhone".to_owned(),
+                    created_at: unix_now(),
+                    last_seen_at: unix_now(),
+                    online: true,
+                }];
+                cx.notify();
+            })
+            .unwrap();
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("remote-no-codes").is_some());
+        assert!(
+            visual
+                .debug_bounds("remote-device-0123456789abcdef")
+                .is_some()
+        );
+        assert!(
+            visual
+                .debug_bounds("remote-revoke-0123456789abcdef")
+                .is_some()
+        );
+        assert!(
+            !settings
+                .read_with(&visual, |this, _| this.remote_steady())
+                .unwrap(),
+            "the device list stays fresh while the panel is open"
+        );
+        cx.update(|cx| cx.global_mut::<Remote>().stop());
+    }
+
+    #[gpui::test]
+    fn adding_a_device_should_mint_a_new_qr_without_restarting(cx: &mut TestAppContext) {
+        let dir =
+            std::env::temp_dir().join(format!("kil-settings-{}-add-device", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        kil_term::server::serve_in_thread(&dir).unwrap();
+        let config = kil_remote::Config {
+            dir,
+            port: 0,
+            host: Some("127.0.0.1".to_owned()),
+            launcher: None,
+            public: false,
+            tunnel_hostname: None,
+            tunnel_token: None,
+            reset_pairing: true,
+        };
+        let settings = settings_window(cx);
+        let mut visual = VisualTestContext::from_window(settings.into(), cx);
+        cx.update(|cx| {
+            cx.global_mut::<Remote>().start(&config).unwrap();
+        });
+        for _ in 0..500 {
+            if cx.update(|cx| {
+                cx.global::<Remote>()
+                    .bridge()
+                    .is_some_and(|bridge| bridge.is_ready())
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        settings
+            .update(&mut visual, |this, _, cx| this.remote_poll(cx))
+            .unwrap();
+        for _ in 0..500 {
+            visual.run_until_parked();
+            if settings
+                .read_with(&visual, |this, _| this.remote_qr.is_some())
+                .unwrap()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let first = settings
+            .read_with(&visual, |this, _| this.remote_code.clone())
+            .unwrap()
+            .expect("a pending code");
+        let bridge = cx.update(|cx| cx.global::<Remote>().bridge().unwrap().clone());
+
+        settings
+            .update(&mut visual, |this, window, cx| {
+                this.remote_add_device(window, cx);
+            })
+            .unwrap();
+        // Same bridge (no restart), and a new code replacing the QR.
+        assert!(std::sync::Arc::ptr_eq(
+            &bridge,
+            &cx.update(|cx| cx.global::<Remote>().bridge().unwrap().clone())
+        ));
+        let second = settings
+            .read_with(&visual, |this, _| this.remote_code.clone())
+            .unwrap()
+            .expect("a new pending code");
+        assert_ne!(first, second);
+        for _ in 0..500 {
+            visual.run_until_parked();
+            if settings
+                .read_with(&visual, |this, _| this.remote_qr.is_some())
+                .unwrap()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            settings
+                .read_with(&visual, |this, _| this.remote_qr.is_some())
+                .unwrap(),
+            "the new code's QR is rendered"
+        );
+        assert!(bridge.devices().is_empty(), "nobody is paired yet");
+        cx.update(|cx| cx.global_mut::<Remote>().stop());
     }
 
     #[test]

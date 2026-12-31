@@ -47,6 +47,18 @@ pub struct SessionDesc {
     pub cwd: String,
     /// A job other than the shell is in the foreground.
     pub busy: bool,
+    /// The foreground non-shell program's name; empty for an idle session or unknown.
+    /// Trailing, so a payload from before it decodes with it empty.
+    pub job: String,
+}
+
+/// A phone's request that the app open a session it spawned in a tab or a split.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdoptRequest {
+    /// The session's id, as in [`Frame::Spawn`].
+    pub id: String,
+    /// 0 new tab, 1 split right, 2 split down.
+    pub placement: u8,
 }
 
 /// One desktop tab as the app's sidebar shows it, published by the app so a phone's roster
@@ -67,6 +79,17 @@ pub struct TabDesc {
     pub active: bool,
     /// 0 idle, 1 running, 2 done, 3 failed.
     pub status: u8,
+    /// The focused pane's foreground non-shell program's name; empty if unknown.
+    /// Trailing (from here on), so a payload from before it decodes with it empty.
+    pub job: String,
+    /// 0 none, 1 done, 2 error, 3 blocked.
+    pub notice_class: u8,
+    /// The notice's headline.
+    pub notice_title: String,
+    /// The notice's detail.
+    pub notice_body: String,
+    /// When the notice was raised, unix milliseconds.
+    pub notice_at_ms: u64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -104,6 +127,12 @@ pub(crate) enum Frame {
     PublishTabs(Vec<TabDesc>),
     /// Asks for the tabs the app published; answered with [`Frame::Tabs`].
     DescribeTabs,
+    /// A phone asks the app to show a session it spawned, in a new tab or a split of the
+    /// active one ([`AdoptRequest`]). Answered with [`Frame::AdoptQueued`] or [`Frame::Failed`].
+    Adopt(AdoptRequest),
+    /// Asks for the phone's adopt requests; answered with [`Frame::Adopts`]. Only a
+    /// non-remote connection may ask.
+    PendingAdopts,
     // Server to client.
     Sessions(Vec<String>),
     Stopped,
@@ -133,6 +162,10 @@ pub(crate) enum Frame {
     /// order. Asked with [`Frame::DescribeTabs`] on its own connection, so an older server
     /// hanging up on the unknown frame disturbs nothing.
     Tabs(Vec<TabDesc>),
+    /// The server took an [`Frame::Adopt`]; the app drains it with [`Frame::PendingAdopts`].
+    AdoptQueued,
+    /// The adopt requests queued, oldest first: each leaves the server as it is read.
+    Adopts(Vec<AdoptRequest>),
 }
 
 impl Frame {
@@ -164,6 +197,10 @@ impl Frame {
             Self::PublishTabs(_) => 24,
             Self::DescribeTabs => 25,
             Self::Tabs(_) => 26,
+            Self::Adopt(_) => 27,
+            Self::AdoptQueued => 28,
+            Self::PendingAdopts => 29,
+            Self::Adopts(_) => 30,
         }
     }
 
@@ -184,7 +221,9 @@ impl Frame {
             | Self::Remote
             | Self::Controllers
             | Self::Describe
-            | Self::DescribeTabs => {}
+            | Self::DescribeTabs
+            | Self::AdoptQueued
+            | Self::PendingAdopts => {}
             Self::Spawn { id, config } => {
                 put.str(id);
                 put.config(config);
@@ -212,6 +251,18 @@ impl Frame {
                     put.str(&desc.title);
                     put.str(&desc.cwd);
                     put.0.push(u8::from(desc.busy));
+                    put.str(&desc.job);
+                }
+            }
+            Self::Adopt(AdoptRequest { id, placement }) => {
+                put.str(id);
+                put.0.push(*placement);
+            }
+            Self::Adopts(requests) => {
+                put.len(requests.len());
+                for AdoptRequest { id, placement } in requests {
+                    put.str(id);
+                    put.0.push(*placement);
                 }
             }
             Self::PublishTabs(tabs) | Self::Tabs(tabs) => {
@@ -273,18 +324,16 @@ impl Frame {
                 Self::Controlling((0..count).map(|_| get.str()).collect::<io::Result<_>>()?)
             }
             22 => Self::Describe,
-            23 => {
-                let count = get.len()?;
-                Self::Roster((0..count).map(|_| get.desc()).collect::<io::Result<_>>()?)
-            }
-            24 => {
-                let count = get.len()?;
-                Self::PublishTabs((0..count).map(|_| get.tab()).collect::<io::Result<_>>()?)
-            }
+            23 => Self::Roster(get.roster()?),
+            24 => Self::PublishTabs(get.tabs()?),
             25 => Self::DescribeTabs,
-            26 => {
+            26 => Self::Tabs(get.tabs()?),
+            27 => Self::Adopt(get.adopt()?),
+            28 => Self::AdoptQueued,
+            29 => Self::PendingAdopts,
+            30 => {
                 let count = get.len()?;
-                Self::Tabs((0..count).map(|_| get.tab()).collect::<io::Result<_>>()?)
+                Self::Adopts((0..count).map(|_| get.adopt()).collect::<io::Result<_>>()?)
             }
             _ => return Err(invalid("unknown frame kind")),
         };
@@ -339,6 +388,11 @@ impl Put<'_> {
         self.0.push(u8::from(tab.pinned));
         self.0.push(u8::from(tab.active));
         self.0.push(tab.status);
+        self.str(&tab.job);
+        self.0.push(tab.notice_class);
+        self.str(&tab.notice_title);
+        self.str(&tab.notice_body);
+        self.u64(tab.notice_at_ms);
     }
 
     fn size(&mut self, size: GridSize) {
@@ -464,29 +518,124 @@ impl Get<'_> {
         })
     }
 
-    fn tab(&mut self) -> io::Result<TabDesc> {
+    /// `None` once the bytes run out: a peer from before the trailing fields sends fewer.
+    fn opt<T>(&mut self, read: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<Option<T>> {
+        if self.0.is_empty() {
+            return Ok(None);
+        }
+        read(self).map(Some)
+    }
+
+    /// A tab list, trying the newer shape (with each tab's `job` and notice) first
+    /// and falling back to the old base-only shape when that does not consume the frame
+    /// exactly: a server from before the extras sends no tail at all, and its next tab's
+    /// first bytes must not be read as this tab's tail.
+    fn tabs(&mut self) -> io::Result<Vec<TabDesc>> {
+        let payload = self.0;
+        let mut tailed = Get(payload);
+        if let Ok(tabs) = tailed.tabs_from(true)
+            && tailed.0.is_empty()
+        {
+            return Ok(tabs);
+        }
+        Get(payload).tabs_from(false)
+    }
+
+    fn tabs_from(&mut self, tail: bool) -> io::Result<Vec<TabDesc>> {
+        let count = self.len()?;
+        (0..count)
+            .map(|_| self.tab(tail))
+            .collect::<io::Result<_>>()
+    }
+
+    fn tab(&mut self, tail: bool) -> io::Result<TabDesc> {
         let title = self.str()?;
         let cwd = self.str()?;
         let session = self.str()?;
         let count = self.len()?;
         let panes = (0..count).map(|_| self.str()).collect::<io::Result<_>>()?;
+        let pinned = self.u8()? != 0;
+        let active = self.u8()? != 0;
+        let status = self.u8()?;
+        if !tail {
+            return Ok(TabDesc {
+                title,
+                cwd,
+                session,
+                panes,
+                pinned,
+                active,
+                status,
+                job: String::new(),
+                notice_class: 0,
+                notice_title: String::new(),
+                notice_body: String::new(),
+                notice_at_ms: 0,
+            });
+        }
+        let job = self.str()?;
+        let notice_class = self.u8()?;
+        if notice_class > 3 {
+            return Err(invalid("notice class"));
+        }
+        let notice_title = self.str()?;
+        let notice_body = self.str()?;
+        let notice_at_ms = self.u64()?;
         Ok(TabDesc {
             title,
             cwd,
             session,
             panes,
-            pinned: self.u8()? != 0,
-            active: self.u8()? != 0,
-            status: self.u8()?,
+            pinned,
+            active,
+            status,
+            job,
+            notice_class,
+            notice_title,
+            notice_body,
+            notice_at_ms,
         })
     }
 
-    fn desc(&mut self) -> io::Result<SessionDesc> {
+    /// A roster, trying the newer shape (each session's `job`) first and falling back
+    /// to the old base-only shape when that does not consume the frame exactly.
+    fn roster(&mut self) -> io::Result<Vec<SessionDesc>> {
+        let payload = self.0;
+        let mut tailed = Get(payload);
+        if let Ok(descs) = tailed.roster_from(true)
+            && tailed.0.is_empty()
+        {
+            return Ok(descs);
+        }
+        Get(payload).roster_from(false)
+    }
+
+    fn roster_from(&mut self, tail: bool) -> io::Result<Vec<SessionDesc>> {
+        let count = self.len()?;
+        (0..count)
+            .map(|_| self.desc(tail))
+            .collect::<io::Result<_>>()
+    }
+
+    fn desc(&mut self, tail: bool) -> io::Result<SessionDesc> {
+        let id = self.str()?;
+        let title = self.str()?;
+        let cwd = self.str()?;
+        let busy = self.u8()? != 0;
+        let job = if tail { self.str()? } else { String::new() };
         Ok(SessionDesc {
+            id,
+            title,
+            cwd,
+            busy,
+            job,
+        })
+    }
+
+    fn adopt(&mut self) -> io::Result<AdoptRequest> {
+        Ok(AdoptRequest {
             id: self.str()?,
-            title: self.str()?,
-            cwd: self.str()?,
-            busy: self.u8()? != 0,
+            placement: self.u8()?,
         })
     }
 
@@ -678,6 +827,36 @@ pub(crate) fn send(stream: &mut impl Write, frame: &Frame) -> io::Result<()> {
     stream.write_all(&out)
 }
 
+/// Writes a `PublishTabs` frame. `legacy` leaves out the trailing `job` and notice
+/// fields, for a session server from before them: that server's decoder reads one base
+/// record at a time, so it would take one tab's extras for the next tab's first field.
+/// The tabs' titles, folders, order and status still arrive whole.
+pub(crate) fn send_tabs(stream: &mut impl Write, tabs: &[TabDesc], legacy: bool) -> io::Result<()> {
+    if !legacy {
+        return send(stream, &Frame::PublishTabs(tabs.to_vec()));
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0; 4]);
+    out.push(Frame::PublishTabs(Vec::new()).kind());
+    let mut put = Put(&mut out);
+    put.len(tabs.len());
+    for tab in tabs {
+        put.str(&tab.title);
+        put.str(&tab.cwd);
+        put.str(&tab.session);
+        put.len(tab.panes.len());
+        for pane in &tab.panes {
+            put.str(pane);
+        }
+        put.0.push(u8::from(tab.pinned));
+        put.0.push(u8::from(tab.active));
+        put.0.push(tab.status);
+    }
+    let len = u32::try_from(out.len() - 4).unwrap_or(u32::MAX);
+    out[..4].copy_from_slice(&len.to_le_bytes());
+    stream.write_all(&out)
+}
+
 /// Reads one frame from a blocking stream; `None` if it closed first.
 pub(crate) fn receive(stream: &mut impl Read) -> io::Result<Option<Frame>> {
     let mut header = [0; 4];
@@ -704,6 +883,23 @@ mod tests {
         frame.encode(&mut out);
         let mut inbox = Inbox { buf: out, start: 0 };
         inbox.next().unwrap().unwrap()
+    }
+
+    fn tab(status: u8) -> TabDesc {
+        TabDesc {
+            title: "build".into(),
+            cwd: "~/code/kil".into(),
+            session: "a-2".into(),
+            panes: vec!["a-1".into(), "a-2".into()],
+            pinned: true,
+            active: false,
+            status,
+            job: "cargo".into(),
+            notice_class: 2,
+            notice_title: "build failed".into(),
+            notice_body: "error: could not compile".into(),
+            notice_at_ms: 1_700_000_000_000,
+        }
     }
 
     #[test]
@@ -754,37 +950,160 @@ mod tests {
                     title: "killi".into(),
                     cwd: "/Users/me/code/kil".into(),
                     busy: true,
+                    job: "cargo".into(),
                 },
                 SessionDesc {
                     id: "b-2".into(),
                     title: String::new(),
                     cwd: String::new(),
                     busy: false,
+                    job: String::new(),
                 },
             ]),
-            Frame::PublishTabs(vec![TabDesc {
-                title: "build".into(),
-                cwd: "~/code/kil".into(),
-                session: "a-2".into(),
-                panes: vec!["a-1".into(), "a-2".into()],
-                pinned: true,
-                active: false,
-                status: 1,
-            }]),
+            Frame::PublishTabs(vec![tab(1)]),
             Frame::DescribeTabs,
+            Frame::Tabs(vec![tab(3)]),
             Frame::Tabs(vec![TabDesc {
-                title: String::new(),
-                cwd: String::new(),
-                session: "b-1".into(),
-                panes: vec!["b-1".into()],
-                pinned: false,
-                active: true,
-                status: 3,
+                job: String::new(),
+                notice_class: 0,
+                notice_title: String::new(),
+                notice_body: String::new(),
+                notice_at_ms: 0,
+                ..tab(0)
             }]),
+            Frame::Adopt(AdoptRequest {
+                id: "p-1".into(),
+                placement: 2,
+            }),
+            Frame::AdoptQueued,
+            Frame::PendingAdopts,
+            Frame::Adopts(vec![
+                AdoptRequest {
+                    id: "p-1".into(),
+                    placement: 0,
+                },
+                AdoptRequest {
+                    id: "p-2".into(),
+                    placement: 1,
+                },
+            ]),
+            Frame::Adopts(Vec::new()),
         ];
         for frame in frames {
             assert_eq!(round_trip(&frame), frame);
         }
+    }
+
+    #[test]
+    fn old_base_only_multi_record_frames_should_decode_whole() {
+        // Two tabs in the pre-extras shape: title, cwd, session, panes, pinned, active,
+        // status, and nothing after.
+        let mut payload = 2_u32.to_le_bytes().to_vec();
+        for (title, session) in [("one", "a-1"), ("two", "a-2")] {
+            wire_str(&mut payload, title);
+            wire_str(&mut payload, "~/code");
+            wire_str(&mut payload, session);
+            payload.extend_from_slice(&1_u32.to_le_bytes());
+            wire_str(&mut payload, session);
+            payload.extend_from_slice(&[0, 0, 1]);
+        }
+        let Ok(Frame::Tabs(tabs)) = Frame::decode(26, &payload) else {
+            panic!("tabs decode")
+        };
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].title, "one");
+        assert_eq!(tabs[1].title, "two");
+        assert!(tabs.iter().all(|t| t.job.is_empty() && t.notice_class == 0));
+
+        // Two sessions in the pre-extras roster shape.
+        let mut payload = 2_u32.to_le_bytes().to_vec();
+        for (id, title) in [("a-1", "zsh"), ("a-2", "killi")] {
+            wire_str(&mut payload, id);
+            wire_str(&mut payload, title);
+            wire_str(&mut payload, "/tmp");
+            payload.push(1);
+        }
+        let Ok(Frame::Roster(descs)) = Frame::decode(23, &payload) else {
+            panic!("roster decode")
+        };
+        assert_eq!(descs.len(), 2);
+        assert_eq!(descs[0].id, "a-1");
+        assert_eq!(descs[1].id, "a-2");
+        assert!(descs.iter().all(|d| d.job.is_empty()));
+    }
+
+    #[test]
+    fn legacy_publish_should_encode_the_base_fields_only() {
+        let tabs = vec![tab(1)];
+        let mut legacy = Vec::new();
+        send_tabs(&mut legacy, &tabs, true).unwrap();
+        let mut full = Vec::new();
+        send_tabs(&mut full, &tabs, false).unwrap();
+        assert!(legacy.len() < full.len(), "legacy omits the extras");
+        let mut get = Get(&legacy[5..]);
+        let decoded = get.tabs_from(false).unwrap();
+        assert!(get.0.is_empty());
+        assert_eq!(decoded[0].title, tabs[0].title);
+        assert_eq!(decoded[0].session, tabs[0].session);
+        assert_eq!(decoded[0].status, tabs[0].status);
+        assert!(decoded[0].job.is_empty() && decoded[0].notice_class == 0);
+        let Ok(Frame::PublishTabs(back)) = Frame::decode(24, &legacy[5..]) else {
+            panic!("publish decode")
+        };
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].title, tabs[0].title);
+        assert!(back[0].job.is_empty());
+    }
+
+    /// A `str` on the wire: `u32` byte length, then the bytes.
+    fn wire_str(out: &mut Vec<u8>, text: &str) {
+        out.extend_from_slice(&u32::try_from(text.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+    }
+
+    #[test]
+    fn descriptions_from_an_older_peer_should_decode_with_the_new_fields_empty() {
+        // A tab as an app from before `job` and the notice sent it: title, cwd, session,
+        // panes, pinned, active, status — and nothing after.
+        let mut old_tab = Vec::new();
+        wire_str(&mut old_tab, "build");
+        wire_str(&mut old_tab, "~/code/kil");
+        wire_str(&mut old_tab, "a-2");
+        old_tab.extend_from_slice(&2_u32.to_le_bytes());
+        wire_str(&mut old_tab, "a-1");
+        wire_str(&mut old_tab, "a-2");
+        old_tab.extend_from_slice(&[1, 0, 1]);
+        let mut payload = 1_u32.to_le_bytes().to_vec();
+        payload.extend_from_slice(&old_tab);
+        assert_eq!(
+            Frame::decode(26, &payload).unwrap(),
+            Frame::Tabs(vec![TabDesc {
+                job: String::new(),
+                notice_class: 0,
+                notice_title: String::new(),
+                notice_body: String::new(),
+                notice_at_ms: 0,
+                ..tab(1)
+            }])
+        );
+
+        // A session as a server from before `job` sent it: id, title, cwd, busy.
+        let mut old_roster = 1_u32.to_le_bytes().to_vec();
+        wire_str(&mut old_roster, "a-1");
+        wire_str(&mut old_roster, "killi");
+        wire_str(&mut old_roster, "/tmp");
+        old_roster.push(1);
+        let desc = SessionDesc {
+            id: "a-1".into(),
+            title: "killi".into(),
+            cwd: "/tmp".into(),
+            busy: true,
+            job: String::new(),
+        };
+        assert_eq!(
+            Frame::decode(23, &old_roster).unwrap(),
+            Frame::Roster(vec![desc])
+        );
     }
 
     #[test]

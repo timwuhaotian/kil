@@ -267,7 +267,7 @@ pub(crate) fn restart_kil() -> bool {
     true
 }
 
-/// `kil --remote` exposes the session server to Agent on Edge over a paired
+/// `kil --remote` exposes the session server to Kil Mobile over a paired
 /// TLS tunnel, printing a QR code to scan. Keeps the same session server the
 /// app runs, so the panes on the phone are the panes on the desk.
 fn remote_config(

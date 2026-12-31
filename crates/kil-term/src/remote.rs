@@ -27,7 +27,9 @@ use crate::{
     server,
     session::{GridSize, Session, SessionConfig, term_config},
     snapshot::Palette,
-    wire::{self, Frame, Inbox, MIN_PROTOCOL, Outbox, PROTOCOL, SessionDesc, TabDesc},
+    wire::{
+        self, AdoptRequest, Frame, Inbox, MIN_PROTOCOL, Outbox, PROTOCOL, SessionDesc, TabDesc,
+    },
 };
 
 /// How long a request to the server may take before it counts as gone.
@@ -172,10 +174,14 @@ impl Client {
     ///
     /// # Errors
     /// If the server is gone.
-    pub fn presence(&self, tabs: Option<&[TabDesc]>) -> io::Result<(Vec<String>, Vec<String>)> {
+    pub fn presence(
+        &self,
+        tabs: Option<&[TabDesc]>,
+        legacy_tabs: bool,
+    ) -> io::Result<(Vec<String>, Vec<String>)> {
         let mut stream = self.connection()?;
         if let Some(tabs) = tabs {
-            wire::send(&mut stream, &Frame::PublishTabs(tabs.to_vec()))?;
+            wire::send_tabs(&mut stream, tabs, legacy_tabs)?;
         }
         wire::send(&mut stream, &Frame::Watchers)?;
         wire::send(&mut stream, &Frame::Controllers)?;
@@ -219,6 +225,27 @@ impl Client {
             Some(Frame::Tabs(tabs)) => Ok(tabs),
             None => Ok(Vec::new()),
             Some(other) => Err(unexpected(&other)),
+        }
+    }
+
+    /// The adopt requests phones queued — open this session in a tab or a split — taken
+    /// out as read. Asked on its own connection: `Some` is a server that answered (an
+    /// empty list when nothing is pending); `None` is a server from before the
+    /// `PendingAdopts` frame, which hangs up on it, or any other non-answer. It never
+    /// disturbs the control connection.
+    ///
+    /// # Errors
+    /// If the server is gone.
+    pub fn pending_adopts(&self) -> io::Result<Option<Vec<AdoptRequest>>> {
+        let mut stream = self.connection()?;
+        wire::send(&mut stream, &Frame::PendingAdopts)?;
+        match wire::receive(&mut stream)? {
+            Some(Frame::Adopts(requests)) => Ok(Some(requests)),
+            Some(other) => {
+                log::warn!("unexpected reply to PendingAdopts: {other:?}");
+                Ok(None)
+            }
+            None => Ok(None),
         }
     }
 

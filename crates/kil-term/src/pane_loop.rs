@@ -10,7 +10,7 @@ use std::{
     borrow::Cow,
     collections::VecDeque,
     io::{self, ErrorKind, Read, Write},
-    os::unix::net::UnixStream,
+    os::unix::{net::UnixStream, process::ExitStatusExt},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
@@ -194,6 +194,8 @@ struct PaneLoop {
 /// What ended the loop.
 enum Stop {
     Exited(std::process::ExitStatus),
+    /// A client sent `Close`: the session is over for every client, as an exit is.
+    ClosedByClient,
     Closed,
 }
 
@@ -253,6 +255,7 @@ impl PaneLoop {
             }
             let mut exited = None;
             let mut closed = false;
+            let mut close_requested = false;
             for event in events.iter() {
                 match event.key {
                     CHILD_EVENT_TOKEN => exited = self.pty.next_child_event().or(exited),
@@ -270,7 +273,7 @@ impl PaneLoop {
                             closed = true;
                         }
                     }
-                    CLIENT_TOKEN => closed |= self.serve_clients(event),
+                    CLIENT_TOKEN => close_requested |= self.serve_clients(event),
                     _ => {}
                 }
             }
@@ -280,17 +283,31 @@ impl PaneLoop {
             if closed {
                 break Stop::Closed;
             }
+            if close_requested {
+                break Stop::ClosedByClient;
+            }
             self.update_interest();
         };
-        if let Stop::Exited(status) = stop {
-            self.events.emit(SessionEvent::ChildExited(status));
-            // The program's last words, written just before it exited (F13).
-            let _ = self.read(&mut buf);
-            self.term.lock().exit();
-            self.events.send_event(TermEvent::Wakeup);
-            for client in &mut self.clients {
-                client.queue(&Frame::Exited(status));
+        match stop {
+            Stop::Exited(status) => {
+                self.events.emit(SessionEvent::ChildExited(status));
+                // The program's last words, written just before it exited (F13).
+                let _ = self.read(&mut buf);
+                self.term.lock().exit();
+                self.events.send_event(TermEvent::Wakeup);
+                for client in &mut self.clients {
+                    client.queue(&Frame::Exited(status));
+                }
             }
+            // The clients read the close as a clean exit, so a phone's mirror shows the
+            // pane ended instead of attaching again to a session that is gone.
+            Stop::ClosedByClient => {
+                let status = std::process::ExitStatus::from_raw(0);
+                for client in &mut self.clients {
+                    client.queue(&Frame::Exited(status));
+                }
+            }
+            Stop::Closed => {}
         }
         self.detach_all(true);
         let _ = self.pty.deregister(&self.poller);

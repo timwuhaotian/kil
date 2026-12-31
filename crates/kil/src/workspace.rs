@@ -20,7 +20,7 @@ use gpui::{
     StyleRefinement, Subscription, Task, WeakEntity, Window, actions, anchored, deferred, div,
     prelude::*, px, relative,
 };
-use kil_term::{Client, Session, TabDesc};
+use kil_term::{AdoptRequest, Client, Session, TabDesc};
 
 use crate::{
     agents::{self, Agent},
@@ -166,6 +166,9 @@ struct Tab {
     group: Option<GroupId>,
     /// A job ended here while the tab was not in view; cleared when it is.
     finished: bool,
+    /// The last notice one of this tab's panes posted, for the phone's control center
+    /// (DESIGN.md §14.4). Runtime-only: never saved, and kept when the tab is activated.
+    last_notice: Option<Notice>,
     animating: bool,
     /// What this tab's panes cost the machine; read every [`MEMORY_INTERVAL`].
     memory: u64,
@@ -224,6 +227,7 @@ impl Tab {
             pinned: false,
             group: None,
             finished: false,
+            last_notice: None,
             animating: false,
             memory: 0,
             shift: Tween::settled(0.),
@@ -731,6 +735,17 @@ enum NotificationClass {
     Blocked,
 }
 
+impl NotificationClass {
+    /// The wire code in `TabDesc.notice_class`: 1 done, 2 error, 3 blocked.
+    fn code(self) -> u8 {
+        match self {
+            Self::Done => 1,
+            Self::Error => 2,
+            Self::Blocked => 3,
+        }
+    }
+}
+
 fn notification_class(notification: &kil_term::Notification) -> Option<NotificationClass> {
     let text = format!("{} {}", notification.title, notification.body).to_lowercase();
     if [
@@ -762,8 +777,35 @@ fn notification_class(notification: &kil_term::Notification) -> Option<Notificat
     }
 }
 
+/// A tab's last notice from one of its panes, as the phone's control center reads it:
+/// the class (0 none, 1 done, 2 error, 3 blocked), the program's own title and body, and
+/// when it was raised. Runtime-only: never saved with the session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Notice {
+    class: u8,
+    title: String,
+    body: String,
+    /// Unix milliseconds.
+    at_ms: u64,
+}
+
+fn notice_class(notification: &kil_term::Notification) -> u8 {
+    notification_class(notification).map_or(0, NotificationClass::code)
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
 pub struct Workspace {
     focus_handle: FocusHandle,
+    /// This workspace's window, for background work that must re-enter it with a window
+    /// (the phone's adopt requests in [`Self::start_watchers_watch`]).
+    window: AnyWindowHandle,
     tabs: Vec<Tab>,
     active: usize,
     next_tab: u64,
@@ -876,6 +918,7 @@ impl Workspace {
         let tabs_scroll = ScrollHandle::new();
         let mut this = Self {
             focus_handle: cx.focus_handle(),
+            window: window.window_handle(),
             tabs: Vec::new(),
             active: 0,
             next_tab: 0,
@@ -986,6 +1029,105 @@ impl Workspace {
             };
             self.push_tab(launch, &client, window, cx);
         }
+    }
+
+    /// Opens the sessions phones asked for (`Adopt` frames, DESIGN.md §14.4): a new tab for
+    /// placement 0, a split of the active tab's focused pane for 1 (right) and 2 (down).
+    /// Invalid ids, ids already shown and sessions that are no longer live are skipped:
+    /// attaching to a session that ended would start a fresh shell in its place.
+    fn adopt_requested(
+        &mut self,
+        requests: Vec<AdoptRequest>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if requests.is_empty() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let live: HashSet<String> = match client.sessions() {
+            Ok(ids) => ids.into_iter().collect(),
+            Err(err) => {
+                log::warn!("adopt requests: listing the server's sessions failed: {err}");
+                return;
+            }
+        };
+        let mut shown: HashSet<String> = self
+            .all_panes()
+            .iter()
+            .map(|pane| pane.read(cx).id().to_owned())
+            .collect();
+        let mut changed = false;
+        for request in requests {
+            if !restore::is_valid_id(&request.id)
+                || !live.contains(&request.id)
+                || !shown.insert(request.id.clone())
+            {
+                continue;
+            }
+            let launch = Launch {
+                id: request.id,
+                attach: true,
+                ..Launch::default()
+            };
+            let split = match request.placement {
+                1 => Some(Axis::Horizontal),
+                2 => Some(Axis::Vertical),
+                _ => None,
+            };
+            let opened =
+                split.is_some_and(|axis| self.adopt_split(&launch.id, axis, &client, window, cx));
+            if !opened {
+                self.push_tab(launch, &client, window, cx);
+            }
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Splits `axis` next to the active tab's focused pane (or the first tab's, when there is
+    /// no active one) with a pane attached to the session. False if there was no tab to split.
+    fn adopt_split(
+        &mut self,
+        id: &str,
+        axis: Axis,
+        client: &Arc<Client>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let index = if self.active < self.tabs.len() {
+            self.active
+        } else {
+            0
+        };
+        let Some(target) = self
+            .tabs
+            .get(index)
+            .filter(|tab| tab.tree.contains(&tab.focused))
+            .map(|tab| tab.focused.clone())
+        else {
+            return false;
+        };
+        let launch = Launch {
+            id: id.to_owned(),
+            attach: true,
+            ..Launch::default()
+        };
+        let pane = self.new_pane(launch, client, window, cx);
+        let tab = &mut self.tabs[index];
+        if !tab.tree.split(&target, axis, pane.clone(), Instant::now()) {
+            log::warn!("adopt request: the split target vanished");
+            self.pane_subscriptions.remove(&pane.entity_id());
+            pane.update(cx, |pane, _| pane.shutdown());
+            return false;
+        }
+        tab.focused = pane.clone();
+        window.focus(&pane.focus_handle(cx));
+        true
     }
 
     /// Reopens the tabs of the last launch; false if there were none. A pane whose session
@@ -2244,6 +2386,16 @@ impl Workspace {
                 if !self.should_deliver_notification(pane, notification) {
                     return;
                 }
+                // The control center's last notice, kept even while the tab is in view and
+                // never cleared by activating it (unlike `finished`).
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.tree.contains(pane)) {
+                    tab.last_notice = Some(Notice {
+                        class: notice_class(notification),
+                        title: notification.title.clone(),
+                        body: notification.body.clone(),
+                        at_ms: unix_now_ms(),
+                    });
+                }
                 let watching = window.is_window_active();
                 let active = self.active;
                 if let Some((index, tab)) = self
@@ -2783,9 +2935,11 @@ impl Workspace {
             .enumerate()
             .map(|(index, tab)| {
                 let focused = tab.focused.read(cx);
+                let info = focused.info();
+                let notice = tab.last_notice.as_ref();
                 TabDesc {
                     title: tab.title(cx).to_string(),
-                    cwd: focused.info().cwd.to_string(),
+                    cwd: info.cwd.to_string(),
                     session: focused.id().to_owned(),
                     panes: tab
                         .tree
@@ -2801,6 +2955,17 @@ impl Workspace {
                         TabStatus::Done => 2,
                         TabStatus::Failed => 3,
                     },
+                    job: info
+                        .job
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_default(),
+                    notice_class: notice.map_or(0, |notice| notice.class),
+                    notice_title: notice
+                        .map(|notice| notice.title.clone())
+                        .unwrap_or_default(),
+                    notice_body: notice.map(|notice| notice.body.clone()).unwrap_or_default(),
+                    notice_at_ms: notice.map_or(0, |notice| notice.at_ms),
                 }
             })
             .collect()
@@ -2809,7 +2974,7 @@ impl Workspace {
     /// Asks the server which sessions a phone watches, every [`WATCHERS_INTERVAL`],
     /// publishing this window's tabs in the same round trip so a phone's roster mirrors the
     /// sidebar. One connection answers all of it (DESIGN.md §6.4), the tabs are published
-    /// only when they changed, and nothing runs at all while the Agent on Edge bridge is
+    /// only when they changed, and nothing runs at all while the Kil Mobile bridge is
     /// off — no phone can be there. The first round runs at once, not after an interval.
     fn start_watchers_watch(&mut self, cx: &mut Context<Self>) {
         // Only ever started from `finish_startup`, which has just installed the client.
@@ -2841,14 +3006,21 @@ impl Workspace {
                 // A socket round trip: keep it off the UI thread, like panes spawning. A
                 // failed one (an older server hangs up on an unknown frame) is ignored:
                 // presence polling carries on either way, and the marks a failed query
-                // left standing are kept.
-                let (answer, tabs) = cx
+                // left standing are kept. The phone's adopt requests ride the same round:
+                // an old server reads them as none pending.
+                let (answer, adopts, tabs) = cx
                     .background_executor()
                     .spawn({
                         let client = Arc::clone(&client);
                         async move {
-                            let answer = client.presence(changed.then_some(tabs.as_slice()));
-                            (answer, tabs)
+                            // Asked first: a server from before `PendingAdopts` hangs up
+                            // on it, and that is how the app knows to publish its tabs
+                            // without the trailing extras such a server cannot read past.
+                            let adopts = client.pending_adopts();
+                            let legacy_tabs = matches!(adopts, Ok(None));
+                            let answer =
+                                client.presence(changed.then_some(tabs.as_slice()), legacy_tabs);
+                            (answer, adopts, tabs)
                         }
                     })
                     .await;
@@ -2866,6 +3038,28 @@ impl Workspace {
                     .is_err()
                 {
                     break;
+                }
+                match adopts {
+                    Ok(Some(requests)) if !requests.is_empty() => {
+                        let window = this.read_with(cx, |this, _| this.window);
+                        let Ok(window) = window else {
+                            break;
+                        };
+                        if window
+                            .update(cx, |root, window, cx| {
+                                if let Ok(workspace) = root.downcast::<Workspace>() {
+                                    workspace.update(cx, |this, cx| {
+                                        this.adopt_requested(requests, window, cx);
+                                    });
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => log::warn!("adopt requests: {err}"),
                 }
                 cx.background_executor().timer(WATCHERS_INTERVAL).await;
             }
@@ -7316,6 +7510,303 @@ mod tests {
         let (workspace, cx) = workspace_on(Arc::clone(&client), None, cx);
         assert_eq!(started(&workspace, cx).0, "orphan-1");
         assert_eq!(tab_count(&workspace, cx), 1);
+        client.stop_all().unwrap();
+    }
+
+    /// A session as a phone's `Spawn` would leave it: running in the server, no desktop
+    /// pane yet.
+    fn phone_session(client: &Client, id: &str) {
+        let config = kil_term::SessionConfig::new(kil_term::GridSize {
+            rows: 24,
+            cols: 80,
+            cell_width: 8,
+            cell_height: 16,
+        });
+        drop(client.spawn(id, config, |_| {}).unwrap());
+    }
+
+    /// Runs one adopt request, as the watcher does when a phone asked for a tab.
+    fn adopt(workspace: &Entity<Workspace>, id: &str, placement: u8, cx: &mut VisualTestContext) {
+        workspace.update_in(cx, |this, window, cx| {
+            this.adopt_requested(
+                vec![AdoptRequest {
+                    id: id.to_owned(),
+                    placement,
+                }],
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+    }
+
+    /// Waits for a pane's session to attach.
+    fn wait_for_pid(pane: &Entity<TerminalPane>, cx: &mut VisualTestContext) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if pane.read_with(cx, |pane, _| pane.pid().is_some()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the pane's session never started");
+    }
+
+    #[gpui::test]
+    fn an_adopt_request_should_open_a_tab_on_the_session(cx: &mut TestAppContext) {
+        let client = test_client();
+        let (workspace, cx) = workspace_on(Arc::clone(&client), None, cx);
+        assert_eq!(tab_count(&workspace, cx), 1);
+        phone_session(&client, "phone-1");
+        adopt(&workspace, "phone-1", 0, cx);
+        assert_eq!(tab_count(&workspace, cx), 2);
+        let pane = workspace.read_with(cx, |this, _| this.tabs[1].focused.clone());
+        wait_for_pid(&pane, cx);
+        assert_eq!(pane_id(&pane, cx), "phone-1");
+        // The phone's own session was attached to, not replaced by a second spawn.
+        assert_eq!(client.sessions().unwrap().len(), 2);
+        // Adopting never steals the user's active tab.
+        assert_eq!(workspace.read_with(cx, |this, _| this.active), 0);
+        client.stop_all().unwrap();
+    }
+
+    #[gpui::test]
+    fn an_adopt_request_for_a_session_already_shown_should_do_nothing(cx: &mut TestAppContext) {
+        let client = test_client();
+        let (workspace, cx) = workspace_on(Arc::clone(&client), None, cx);
+        let (id, _) = started(&workspace, cx);
+        let before: Vec<_> = workspace.read_with(cx, |this, _| {
+            this.tabs
+                .iter()
+                .map(|tab| (tab.id, tab.focused.clone()))
+                .collect()
+        });
+        adopt(&workspace, &id, 0, cx);
+        assert_eq!(tab_count(&workspace, cx), 1);
+        assert_eq!(
+            workspace.read_with(cx, |this, _| {
+                this.tabs
+                    .iter()
+                    .map(|tab| (tab.id, tab.focused.clone()))
+                    .collect::<Vec<_>>()
+            }),
+            before
+        );
+        assert_eq!(client.sessions().unwrap(), [id]);
+        client.stop_all().unwrap();
+    }
+
+    #[gpui::test]
+    fn an_adopt_request_for_a_session_that_ended_should_not_open_a_shell(cx: &mut TestAppContext) {
+        let client = test_client();
+        let (workspace, cx) = workspace_on(Arc::clone(&client), None, cx);
+        let config = kil_term::SessionConfig::new(kil_term::GridSize {
+            rows: 24,
+            cols: 80,
+            cell_width: 8,
+            cell_height: 16,
+        });
+        let ended = client.spawn("ended-1", config, |_| {}).unwrap();
+        ended.close();
+        for _ in 0..500 {
+            if client
+                .sessions()
+                .is_ok_and(|ids| !ids.iter().any(|id| id == "ended-1"))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!client.sessions().unwrap().iter().any(|id| id == "ended-1"));
+        adopt(&workspace, "ended-1", 0, cx);
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(tab_count(&workspace, cx), 1);
+        assert!(
+            !client.sessions().unwrap().iter().any(|id| id == "ended-1"),
+            "no fresh shell was started in the ended session's place"
+        );
+        client.stop_all().unwrap();
+    }
+
+    #[gpui::test]
+    fn an_adopt_request_with_split_placement_should_split_the_active_tab(cx: &mut TestAppContext) {
+        let client = test_client();
+        let (workspace, cx) = workspace_on(Arc::clone(&client), None, cx);
+        phone_session(&client, "phone-right");
+        adopt(&workspace, "phone-right", 1, cx);
+        assert_eq!(tab_count(&workspace, cx), 1);
+        let axis = workspace.read_with(cx, |this, _| match this.tabs[0].tree.root() {
+            Node::Split(split) => Some(split.axis),
+            Node::Leaf(_) => None,
+        });
+        assert_eq!(axis, Some(Axis::Horizontal));
+        let pane = workspace.read_with(cx, |this, _| this.tabs[0].focused.clone());
+        wait_for_pid(&pane, cx);
+        assert_eq!(pane_id(&pane, cx), "phone-right");
+
+        phone_session(&client, "phone-down");
+        adopt(&workspace, "phone-down", 2, cx);
+        // The focused pane (the right one) is split down inside the horizontal split.
+        let nested_axis = workspace.read_with(cx, |this, _| match this.tabs[0].tree.root() {
+            Node::Split(split) => match &split.second {
+                Node::Split(inner) => Some(inner.axis),
+                Node::Leaf(_) => None,
+            },
+            Node::Leaf(_) => None,
+        });
+        assert_eq!(nested_axis, Some(Axis::Vertical));
+        assert_eq!(
+            workspace.read_with(cx, |this, _| this.tabs[0].tree.leaves().len()),
+            3
+        );
+        let pane = workspace.read_with(cx, |this, _| this.tabs[0].focused.clone());
+        wait_for_pid(&pane, cx);
+        assert_eq!(pane_id(&pane, cx), "phone-down");
+        client.stop_all().unwrap();
+    }
+
+    #[gpui::test]
+    fn an_adopt_request_from_the_server_should_open_a_tab_from_the_watchers_poll(
+        cx: &mut TestAppContext,
+    ) {
+        use std::io::{Read as _, Write as _};
+
+        let dir = std::env::temp_dir().join(format!("kil-wst-{}-adopts", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        kil_term::server::serve_in_thread(&dir).unwrap();
+        let client = Arc::new(Client::connect(&dir).unwrap());
+        let (workspace, cx) = workspace_on(Arc::clone(&client), None, cx);
+        assert_eq!(tab_count(&workspace, cx), 1);
+        phone_session(&client, "phone-polled");
+
+        // A phone declares itself remote, says hello, and asks for its session in a new tab.
+        let frame = |kind: u8, payload: &[u8]| {
+            let mut out = u32::try_from(payload.len() + 1)
+                .unwrap()
+                .to_le_bytes()
+                .to_vec();
+            out.push(kind);
+            out.extend_from_slice(payload);
+            out
+        };
+        let mut phone =
+            std::os::unix::net::UnixStream::connect(kil_term::server::socket_path(&dir)).unwrap();
+        phone
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        phone.write_all(&frame(19, &[])).unwrap();
+        phone.write_all(&frame(1, &2_u32.to_le_bytes())).unwrap();
+        let mut adopt = u32::try_from("phone-polled".len())
+            .unwrap()
+            .to_le_bytes()
+            .to_vec();
+        adopt.extend_from_slice(b"phone-polled");
+        adopt.push(0);
+        phone.write_all(&frame(27, &adopt)).unwrap();
+        // The server answers the hello with its own hello (1), then acknowledges the
+        // request with `AdoptQueued` (28).
+        let read_kind = |phone: &mut std::os::unix::net::UnixStream| {
+            let mut header = [0u8; 4];
+            phone.read_exact(&mut header).unwrap();
+            let mut body = vec![0u8; usize::try_from(u32::from_le_bytes(header)).unwrap()];
+            phone.read_exact(&mut body).unwrap();
+            body.first().copied()
+        };
+        assert_eq!(read_kind(&mut phone), Some(1));
+        assert_eq!(read_kind(&mut phone), Some(28));
+
+        // The watcher's next round drains the request and opens the tab.
+        for _ in 0..50 {
+            cx.executor().advance_clock(WATCHERS_INTERVAL);
+            cx.run_until_parked();
+            if tab_count(&workspace, cx) == 2 {
+                break;
+            }
+        }
+        assert_eq!(tab_count(&workspace, cx), 2);
+        let pane = workspace.read_with(cx, |this, _| this.tabs[1].focused.clone());
+        wait_for_pid(&pane, cx);
+        assert_eq!(pane_id(&pane, cx), "phone-polled");
+        client.stop_all().unwrap();
+    }
+
+    #[gpui::test]
+    fn a_tab_notice_and_job_should_reach_the_descriptions_and_survive_activation(
+        cx: &mut TestAppContext,
+    ) {
+        let client = test_client();
+        let (workspace, cx) = workspace_on(Arc::clone(&client), None, cx);
+        let pane = workspace.read_with(cx, |this, _| this.tabs[0].focused.clone());
+        let desc = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |this, cx| this.tab_descriptions(cx).remove(0))
+        };
+        let before = desc(cx);
+        assert_eq!(
+            (
+                before.notice_class,
+                before.notice_title.as_str(),
+                before.notice_body.as_str(),
+                before.notice_at_ms,
+            ),
+            (0, "", "", 0)
+        );
+
+        pane.update(cx, |pane, cx| {
+            pane.set_agent_for_test(Some(Agent::Claude), cx);
+        });
+        assert_eq!(desc(cx).job, "claude");
+
+        cx.deactivate_window();
+        pane.update(cx, |_, cx| {
+            cx.emit(PaneEvent::Notified(kil_term::Notification {
+                title: "Claude".into(),
+                body: "Blocked: Permission needed".into(),
+            }));
+        });
+        cx.run_until_parked();
+        let blocked = desc(cx);
+        assert_eq!(
+            (
+                blocked.notice_class,
+                blocked.notice_title.as_str(),
+                blocked.notice_body.as_str(),
+                blocked.status,
+            ),
+            (3, "Claude", "Blocked: Permission needed", 2)
+        );
+        assert!(blocked.notice_at_ms > 0);
+
+        // Activating clears `finished` (the sidebar mark) but keeps the notice.
+        cx.dispatch_action(SelectTab1);
+        let read = desc(cx);
+        assert_eq!((read.status, read.notice_class), (0, 3));
+        assert_eq!(read.notice_body, "Blocked: Permission needed");
+
+        for (title, body, class) in [
+            ("Claude", "Error: API down", 2),
+            ("killi", "Done", 1),
+            ("killi", "Ping", 0),
+        ] {
+            pane.update(cx, |_, cx| {
+                cx.emit(PaneEvent::Notified(kil_term::Notification {
+                    title: title.into(),
+                    body: body.into(),
+                }));
+            });
+            cx.run_until_parked();
+            let notice = desc(cx);
+            assert_eq!(
+                (
+                    notice.notice_class,
+                    notice.notice_title.as_str(),
+                    notice.notice_body.as_str(),
+                ),
+                (class, title, body)
+            );
+        }
         client.stop_all().unwrap();
     }
 

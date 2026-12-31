@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Expose Kil's session server to Agent on Edge over a paired TLS tunnel."
+description = "Expose Kil's session server to Kil Mobile over a paired TLS tunnel."
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -17,6 +17,7 @@ categories.workspace = true
 kil-term.workspace = true
 anyhow.workspace = true
 env_logger.workspace = true
+libc.workspace = true
 log.workspace = true
 # print_qr only uses the unconditional render::unicode module; defaults would pull the svg
 # renderer and a second copy of `image` (0.24) for nothing.

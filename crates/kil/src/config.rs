@@ -51,11 +51,17 @@ fn read_path(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-/// Reads `name` from the config directory; a missing file is `Ok(None)`.
 fn load(name: &str) -> Result<Option<String>, String> {
-    file(name)
-        .map_or(Ok(None), |path| read_path(&path))
-        .map_err(|err| format!("{name}: {err}"))
+    file(name).map_or(Ok(None), |path| load_path(name, &path))
+}
+
+/// Reads `name` at `path`; a missing file is `Ok(None)`. `config.toml` is tightened to
+/// owner-only when it exists with looser permissions: it can hold the tunnel token.
+fn load_path(name: &str, path: &Path) -> Result<Option<String>, String> {
+    if name == "config.toml" {
+        tighten_config(path);
+    }
+    read_path(path).map_err(|err| format!("{name}: {err}"))
 }
 
 /// Reads `name`, reporting a failure as a notice.
@@ -110,8 +116,43 @@ fn edit_settings_at(path: &Path, edit: impl FnOnce(&str) -> String) -> Result<Se
         .map_or(Ok(()), fs::create_dir_all)
         // In place, not write-and-rename: config.toml is often a symlink into dotfiles.
         .and_then(|()| fs::write(path, text))
+        .and_then(|()| restrict_config(path))
         .map_err(|err| err.to_string())?;
     Ok(parsed)
+}
+
+/// `config.toml` can hold the Cloudflare Tunnel token: keep it owner-only.
+#[cfg(unix)]
+fn restrict_config(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn restrict_config(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Tightens `config.toml` when it exists with group or other access. Best effort: a
+/// failure is logged and the file still loads.
+#[expect(
+    clippy::verbose_bit_mask,
+    reason = "the octal permission mask reads clearer than trailing_zeros"
+)]
+fn tighten_config(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(metadata) = fs::metadata(path) else {
+            return;
+        };
+        if metadata.permissions().mode() & 0o077 == 0 {
+            return;
+        }
+    }
+    if let Err(err) = restrict_config(path) {
+        log::warn!("config.toml: could not restrict permissions: {err}");
+    }
 }
 
 /// Applies both files and returns problems to show the user. An invalid `config.toml`
@@ -218,6 +259,45 @@ mod tests {
             (settings.font_size, fs::read_to_string(&path).unwrap()),
             (px(15.), "font_size = 15.0\n".to_owned())
         );
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_setting_should_restrict_config_toml_to_its_owner() {
+        let path = scratch("mode");
+        write_setting_at(&path, "font_size", &15.0.into()).unwrap();
+        assert_eq!(mode(&path), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loading_a_loose_config_toml_should_tighten_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = scratch("tighten");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "font_size = 14.0\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            load_path("config.toml", &path),
+            Ok(Some("font_size = 14.0\n".to_owned()))
+        );
+        assert_eq!(mode(&path), 0o600);
+        // A file without group or other access is left as it is.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(load_path("config.toml", &path).is_ok());
+        assert_eq!(mode(&path), 0o400);
+        // Only config.toml is tightened: keymap.toml has no secret.
+        let keymap = path.with_file_name("keymap.toml");
+        fs::write(&keymap, "").unwrap();
+        fs::set_permissions(&keymap, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(load_path("keymap.toml", &keymap), Ok(Some(String::new())));
+        assert_eq!(mode(&keymap), 0o644);
     }
 
     #[test]

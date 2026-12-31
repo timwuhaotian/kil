@@ -31,11 +31,11 @@ pub struct Settings {
     pub sidebar_opacity: Option<f32>,
     /// Check for, download and install updates without being asked (DESIGN.md §15).
     pub auto_update: bool,
-    /// The user's own Cloudflare Tunnel's public hostname, for public Agent on Edge.
+    /// The user's own Cloudflare Tunnel's public hostname, for public Kil Mobile.
     pub tunnel_hostname: Option<String>,
     /// That tunnel's token, from Cloudflare Zero Trust.
     pub tunnel_token: Option<String>,
-    /// Run the Agent on Edge bridge; remembered so it restarts with Kil.
+    /// Run the Kil Mobile bridge; remembered so it restarts with Kil.
     pub remote_enabled: bool,
     /// Expose that bridge through the user's Cloudflare Tunnel.
     pub remote_public: bool,

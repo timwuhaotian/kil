@@ -15,7 +15,9 @@ use std::{
 };
 
 use common::{SIZE, program, screen, sh, wait_for_foreground, wait_for_text, wait_until, zsh};
-use kil_term::{Client, Session, SessionConfig, SessionEvent, TabDesc, diagnostics, server};
+use kil_term::{
+    AdoptRequest, Client, Session, SessionConfig, SessionEvent, TabDesc, diagnostics, server,
+};
 
 /// A server of its own, so the tests don't share sessions.
 #[expect(clippy::unwrap_used, reason = "test helper: a failure fails the test")]
@@ -35,6 +37,31 @@ fn spawn(client: &Client, id: &str, config: &SessionConfig) -> Session {
 #[expect(clippy::unwrap_used, reason = "test helper: a failure fails the test")]
 fn attach(client: &Client, id: &str) -> Session {
     client.attach(id, 1_000, |_| {}).unwrap().unwrap()
+}
+
+/// A published tab with the notice fields unset, as the app sends one that has none.
+fn tab(
+    title: &str,
+    session: &str,
+    panes: &[&str],
+    pinned: bool,
+    active: bool,
+    status: u8,
+) -> TabDesc {
+    TabDesc {
+        title: title.into(),
+        cwd: "~/code/kil".into(),
+        session: session.into(),
+        panes: panes.iter().map(|pane| (*pane).to_owned()).collect(),
+        pinned,
+        active,
+        status,
+        job: String::new(),
+        notice_class: 0,
+        notice_title: String::new(),
+        notice_body: String::new(),
+        notice_at_ms: 0,
+    }
 }
 
 #[test]
@@ -91,33 +118,25 @@ fn presence_should_publish_and_answer_watchers_on_one_connection() {
     // published tabs standing.
     let (_dir, client) = server("presence");
     let first = spawn(&client, "a-1", &sh("exec /bin/sleep 600"));
-    let tabs = vec![TabDesc {
-        title: "presence".into(),
-        cwd: String::new(),
-        session: "a-1".into(),
-        panes: vec!["a-1".into()],
-        pinned: false,
-        active: true,
-        status: 0,
-    }];
+    let tabs = vec![tab("presence", "a-1", &["a-1"], false, true, 0)];
     assert_eq!(
-        client.presence(Some(&tabs)).unwrap(),
+        client.presence(Some(&tabs), false).unwrap(),
         (Vec::<String>::new(), Vec::<String>::new())
     );
     assert_eq!(client.tabs().unwrap(), tabs);
     assert_eq!(
-        client.presence(None).unwrap(),
+        client.presence(None, false).unwrap(),
         (Vec::<String>::new(), Vec::<String>::new())
     );
     assert_eq!(client.tabs().unwrap(), tabs);
     // A phone attaching shows up in the same round trip's answer, and its leaving clears it.
     let phone = attach(&client, "a-1");
     assert!(wait_until(Duration::from_secs(5), || client
-        .presence(None)
+        .presence(None, false)
         .is_ok_and(|(watched, _)| watched == ["a-1"])));
     drop(phone);
     assert!(wait_until(Duration::from_secs(5), || client
-        .presence(None)
+        .presence(None, false)
         .is_ok_and(|(watched, _)| watched.is_empty())));
     drop(first);
     client.stop_all().unwrap();
@@ -144,6 +163,7 @@ fn roster_should_describe_sessions_without_attaching() {
                     && roster[0].title == "roster-title"
                     && roster[0].cwd == "/private/tmp"
                     && roster[0].busy
+                    && roster[0].job == "sleep"
             }
         )),
         "{:?}",
@@ -161,20 +181,11 @@ fn published_tabs_should_come_back_in_order_filtered_to_live_sessions() {
     let (dir, client) = server("tabs");
     let one = spawn(&client, "a-1", &sh("exec /bin/sleep 600"));
     let two = spawn(&client, "a-2", &sh("exec /bin/sleep 600"));
-    let tab = |title: &str, session: &str, panes: &[&str], status: u8| TabDesc {
-        title: title.into(),
-        cwd: "~/code/kil".into(),
-        session: session.into(),
-        panes: panes.iter().map(|pane| (*pane).to_owned()).collect(),
-        pinned: title == "second",
-        active: title == "first",
-        status,
-    };
     client
         .publish_tabs(&[
-            tab("second", "dead", &["dead", "a-2"], 1),
-            tab("first", "a-1", &["a-1"], 2),
-            tab("gone", "dead", &["dead"], 0),
+            tab("second", "dead", &["dead", "a-2"], true, false, 1),
+            tab("first", "a-1", &["a-1"], false, true, 2),
+            tab("gone", "dead", &["dead"], false, false, 0),
         ])
         .unwrap();
     // Publishing has no reply, on its own connection: poll until the server took it.
@@ -827,6 +838,252 @@ fn next_of_kind(frames: &mpsc::Receiver<(u8, Vec<u8>)>, kind: u8) -> Option<Vec<
     std::iter::from_fn(|| frames.recv_timeout(Duration::from_secs(10)).ok())
         .find(|(found, _)| *found == kind)
         .map(|(_, payload)| payload)
+}
+
+/// A `str` on the wire: `u32` byte length, then the bytes.
+#[expect(clippy::unwrap_used, reason = "test helper: a failure fails the test")]
+fn wire_str(text: &str) -> Vec<u8> {
+    let mut out = u32::try_from(text.len()).unwrap().to_le_bytes().to_vec();
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
+/// A connected client past its hello, set up to read frame by frame.
+#[expect(clippy::unwrap_used, reason = "test helper: a failure fails the test")]
+fn raw_hello(dir: &std::path::Path, remote: bool) -> UnixStream {
+    let mut stream = UnixStream::connect(server::socket_path(dir)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    if remote {
+        stream.write_all(&frame(19, &[])).unwrap();
+    }
+    stream.write_all(&frame(1, &2_u32.to_le_bytes())).unwrap();
+    assert_eq!(read_frame(&mut stream).map(|(kind, _)| kind), Some(1));
+    stream
+}
+
+#[test]
+fn a_remote_adopt_should_queue_and_the_app_should_drain_it() {
+    // A phone asks the app to show a session it spawned: the server holds the request
+    // until the app asks for it, and hands each one over once.
+    let (dir, client) = server("adopt");
+    let mut phone = raw_hello(&dir, true);
+    let mut payload = wire_str("p-1");
+    payload.push(1);
+    phone.write_all(&frame(27, &payload)).unwrap();
+    assert_eq!(read_frame(&mut phone).map(|(kind, _)| kind), Some(28));
+    let request = AdoptRequest {
+        id: "p-1".into(),
+        placement: 1,
+    };
+    assert_eq!(client.pending_adopts().unwrap(), Some(vec![request]));
+    assert_eq!(
+        client.pending_adopts().unwrap(),
+        Some(Vec::<AdoptRequest>::new())
+    );
+}
+
+#[test]
+fn an_adopt_with_an_invalid_id_should_be_refused() {
+    let (dir, client) = server("adopt-invalid");
+    let mut phone = raw_hello(&dir, true);
+    for bad in ["", "has space", "a/b", &"x".repeat(65)] {
+        let mut payload = wire_str(bad);
+        payload.push(0);
+        phone.write_all(&frame(27, &payload)).unwrap();
+        let (kind, message) = read_frame(&mut phone).unwrap();
+        assert_eq!(kind, 13, "{bad:?}");
+        assert!(
+            String::from_utf8_lossy(&message).contains("invalid"),
+            "{message:?}"
+        );
+    }
+    assert_eq!(
+        client.pending_adopts().unwrap(),
+        Some(Vec::<AdoptRequest>::new())
+    );
+}
+
+#[test]
+fn pending_adopts_should_be_refused_from_a_remote_connection() {
+    // Only the app drains the queue: a phone's question is dropped like its tabs, and the
+    // queued requests stay for the app.
+    let (dir, client) = server("pending-remote");
+    let mut phone = raw_hello(&dir, true);
+    let mut payload = wire_str("p-1");
+    payload.push(0);
+    phone.write_all(&frame(27, &payload)).unwrap();
+    assert_eq!(read_frame(&mut phone).unwrap().0, 28);
+    phone.write_all(&frame(29, &[])).unwrap();
+    phone.write_all(&frame(2, &[])).unwrap();
+    // Nothing is sent for the dropped PendingAdopts: the list reply comes straight after.
+    assert_eq!(read_frame(&mut phone).unwrap().0, 9);
+    assert_eq!(
+        client.pending_adopts().unwrap(),
+        Some(vec![AdoptRequest {
+            id: "p-1".into(),
+            placement: 0,
+        }])
+    );
+}
+
+#[test]
+fn a_remote_stop_all_should_be_refused() {
+    // A phone may end a session it shows, never every desktop job.
+    let (dir, client) = server("remote-stop-all");
+    let session = spawn(&client, "a-1", &sh("exec /bin/sleep 600"));
+    let pid = session.pid();
+    let mut phone = raw_hello(&dir, true);
+    phone.write_all(&frame(3, &[])).unwrap();
+    let (kind, message) = read_frame(&mut phone).unwrap();
+    assert_eq!(kind, 13);
+    assert!(
+        String::from_utf8_lossy(&message).contains("remote"),
+        "{message:?}"
+    );
+    assert_eq!(client.sessions().unwrap(), ["a-1"]);
+    assert!(diagnostics::exists(pid));
+    // A local client still stops everything.
+    client.stop_all().unwrap();
+    assert!(!diagnostics::exists(pid));
+}
+
+#[test]
+fn adopt_requests_should_be_capped_dropping_the_oldest() {
+    let (dir, client) = server("adopt-cap");
+    let mut phone = raw_hello(&dir, false);
+    for n in 0..10 {
+        let mut payload = wire_str(&format!("p-{n}"));
+        payload.push(0);
+        phone.write_all(&frame(27, &payload)).unwrap();
+        assert_eq!(read_frame(&mut phone).unwrap().0, 28);
+    }
+    let drained = client.pending_adopts().unwrap().unwrap();
+    assert_eq!(
+        drained,
+        (2..10)
+            .map(|n| AdoptRequest {
+                id: format!("p-{n}"),
+                placement: 0,
+            })
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        client.pending_adopts().unwrap(),
+        Some(Vec::<AdoptRequest>::new())
+    );
+}
+
+#[test]
+fn adopt_requests_should_expire_after_ten_seconds() {
+    let (dir, client) = server("adopt-ttl");
+    let mut phone = raw_hello(&dir, false);
+    let mut payload = wire_str("p-old");
+    payload.push(2);
+    phone.write_all(&frame(27, &payload)).unwrap();
+    assert_eq!(read_frame(&mut phone).unwrap().0, 28);
+    std::thread::sleep(Duration::from_millis(10_500));
+    assert_eq!(
+        client.pending_adopts().unwrap(),
+        Some(Vec::<AdoptRequest>::new())
+    );
+}
+
+#[test]
+fn an_old_server_should_read_pending_adopts_as_none() {
+    // A server from before the frame hangs up on it; a server that answers with another
+    // frame is just as harmless. Both read as `None` — an older server, not an error.
+    let dir = std::env::temp_dir().join(format!("kil-srv-{}-old-adopts", std::process::id()));
+    old_server(&dir, 1, None);
+    let client = Client::connect(&dir).unwrap();
+    assert_eq!(client.pending_adopts().unwrap(), None);
+
+    let dir = std::env::temp_dir().join(format!("kil-srv-{}-reply-adopts", std::process::id()));
+    old_server(&dir, 2, Some(frame(9, &0_u32.to_le_bytes())));
+    let client = Client::connect(&dir).unwrap();
+    assert_eq!(client.pending_adopts().unwrap(), None);
+}
+
+/// A server speaking `protocol` that answers each hello on a thread of its own, then
+/// reads the next frame and hangs up, or answers it with `reply`: as a server from before
+/// a frame does.
+#[expect(clippy::unwrap_used, reason = "test helper: a failure fails the test")]
+fn old_server(dir: &std::path::Path, protocol: u32, reply: Option<Vec<u8>>) {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(server::socket_path(dir)).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let reply = reply.clone();
+            std::thread::spawn(move || {
+                let mut hello = [0_u8; 9];
+                if stream.read_exact(&mut hello).is_err()
+                    || stream
+                        .write_all(&frame(1, &protocol.to_le_bytes()))
+                        .is_err()
+                {
+                    return;
+                }
+                let mut next = [0_u8; 5];
+                if stream.read_exact(&mut next).is_err() {
+                    return;
+                }
+                if let Some(reply) = reply {
+                    let _ = stream.write_all(&reply);
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn close_should_send_a_clean_exit_to_every_attached_client() {
+    // A phone may end the session it shows: the other clients read a clean exit rather
+    // than a dropped connection, so a mirror ends instead of attaching again.
+    let (dir, client) = server("close-exit");
+    drop(spawn(&client, "a-1", &sh("exec /bin/sleep 600")));
+    let (_desk, desk) = raw_attach(&dir, "a-1", false);
+    let (mut phone, phone_frames) = raw_attach(&dir, "a-1", true);
+    assert!(next_of_kind(&desk, 11).is_some());
+    assert!(next_of_kind(&phone_frames, 11).is_some());
+    phone.write_all(&frame(8, &[])).unwrap();
+    assert_eq!(next_of_kind(&desk, 15), Some(0_u32.to_le_bytes().to_vec()));
+    assert_eq!(
+        next_of_kind(&phone_frames, 15),
+        Some(0_u32.to_le_bytes().to_vec())
+    );
+    assert!(wait_until(Duration::from_secs(5), || client
+        .sessions()
+        .unwrap()
+        .is_empty()));
+}
+
+#[test]
+fn the_roster_should_carry_the_foreground_job() {
+    let (_dir, client) = server("roster-job");
+    let session = spawn(&client, "a-1", &zsh());
+    assert!(wait_until(Duration::from_secs(5), || session
+        .foreground()
+        .is_some_and(|fg| fg.is_shell)));
+    assert!(
+        wait_until(Duration::from_secs(5), || client.roster().is_ok_and(
+            |roster| roster.len() == 1 && roster[0].job.is_empty() && !roster[0].busy
+        )),
+        "{:?}",
+        client.roster().unwrap()
+    );
+    session.write(b"/bin/sleep 600\n".as_slice());
+    assert!(wait_for_foreground(&session, "sleep"));
+    assert!(
+        wait_until(Duration::from_secs(5), || client.roster().is_ok_and(
+            |roster| roster.len() == 1 && roster[0].job == "sleep" && roster[0].busy
+        )),
+        "{:?}",
+        client.roster().unwrap()
+    );
+    client.stop_all().unwrap();
 }
 
 #[test]
